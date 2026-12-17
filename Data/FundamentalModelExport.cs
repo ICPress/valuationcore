@@ -118,7 +118,7 @@ public static class FundamentalModelExport
  ["ResourceRunoffRate"]="Annual activity runoff assumption for royalty/resource cash; not a reported production-growth figure.",
  ["CashConversionCap"]="Maximum sustainable airline cash relative to positive reported earnings capacity; negative post-capex cash is never raised to earnings.",
  ["RequireCommonEquity"]="Requires a verified common or tangible-common claim rather than preferred-inclusive total book.",
- ["PeerClass"]="DB-owned business comparability class; mismatched classes do not enter valuation convergence targets.",
+ ["PeerClass"]="Configured business classification. Numerical peers come from the selected main instrument in stock_ticker_peer.",
  ["MissingFundingPremium"]="Additional configured uncertainty premium when industrial leverage observations are incomplete.",
  ["ReportedDebtRate"]="Observed matched-period yield or an issuer-reported weighted borrowing rate. It is never normalized annual P&L interest divided by current-quarter debt. Missing exposure remains UNAVAILABLE.",
  ["FundingCostCarry"]="Annual-equivalent gross funding expense retained separately when no reliable debt yield exists. Positive recent funding expense above the configured debt-rate charge is NOT silently removed. It scales with activity and can be changed explicitly as a scenario assumption.",

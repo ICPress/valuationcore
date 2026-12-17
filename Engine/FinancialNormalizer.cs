@@ -3,7 +3,7 @@ namespace Platform.Valuation;
 
 public sealed class FinancialNormalizer
 {
-    static readonly HashSet<string> Stocks=["ReportedBorrowingRate","InventoryDaysReported","Inventory","AverageInventory","CurrentDebt","RemainingPerformanceObligations","NetRevenueRetention","CombinedRatio","AllInSustainingCost","Debt","Cash","Assets","Liabilities","Equity","CommonEquity","CommonBookPerShare","TangibleBookPerShare","TangibleCommonEquity","PreferredEquity","RateBase","AllowedRoe","RegulatedEquityRatio","ResourceNav","TotalEquity","NoncontrollingInterest","Nav","NavPerShare","BasicShares","DilutedShares","EndShares","Shares","EarningAssets","LoanAssets","Arr","ActiveCustomers"];
+    static readonly HashSet<string> Stocks=["DebtDueYear1","DebtDueYear2","DebtDueYear3","DebtDueYear4","DebtDueYear5","RestrictedCash","ReportedBorrowingRate","InventoryDaysReported","Inventory","AverageInventory","CurrentDebt","RemainingPerformanceObligations","NetRevenueRetention","CombinedRatio","AllInSustainingCost","Debt","Cash","Assets","Liabilities","Equity","CommonEquity","CommonBookPerShare","TangibleBookPerShare","TangibleCommonEquity","PreferredEquity","RateBase","AllowedRoe","RegulatedEquityRatio","ResourceNav","TotalEquity","NoncontrollingInterest","Nav","NavPerShare","BasicShares","DilutedShares","EndShares","Shares","EarningAssets","LoanAssets","Arr","ActiveCustomers"];
     public static readonly HashSet<string> SectorSnapshotFields=["Rotce","NetInterestMargin","Cet1Ratio","EfficiencyRatio","Tier1Ratio","LoanDepositRatio","NetChargeOffRatio","ReturnOnAssets","PassengerLoadFactor","RevenuePerAsm","CostPerAsm","PassengerYield","AvailableSeatMiles","RevenuePassengerMiles","HotelRevpar","HotelAdr","HotelOccupancy","OilProductionDaily","OilCostPerBoe","StandardizedReserveValue"];
     static double? Get(FinancialValues v,string key)=>(double?)typeof(FinancialValues).GetProperty(key)!.GetValue(v);
     static void Set(FinancialValues v,string key,double? value)=>typeof(FinancialValues).GetProperty(key)!.SetValue(v,value);
@@ -39,7 +39,12 @@ public sealed class FinancialNormalizer
                         if(conversion is null){result.Issues.Add(new(){ReportId=r.ReportId,IssueKey="currency_"+group.Key,Description=$"{group.Key}: no sufficiently complete dated ECB USD conversion for {o.Unit} in the report period."});continue;}
                         value*=conversion.UsdPerUnit;result.Conversions.Add(new(){ReportId=r.ReportId,SourceReportId=r.ReportId,FieldKey=group.Key,SourceUnit=o.Unit,UsdPerUnit=conversion.UsdPerUnit,FirstRateDate=conversion.FirstRateDate,LastRateDate=conversion.LastRateDate,Method=conversion.Method});
                     }
-                    Set(v,group.Key,value);break;
+                    Set(v,group.Key,value);
+                    if(group.Key=="Sbc"&&alias.SourceKind=="fact"&&alias.AliasKey=="AllocatedShareBasedCompensationExpense")
+                        result.Issues.Add(new(){ReportId=r.ReportId,IssueKey="allocated_compensation_reserve",Description="SBC uses reported allocated share-based compensation expense because primary SBC observations are missing. Such expense may include cash-settled awards. Charging its full amount is a conservative owner-cash reserve and may overlap cash compensation already paid in CFO; review the settlement mix before relying on this estimate."});
+                    if(group.Key=="Cash"&&alias.SourceKind=="fact"&&alias.AliasKey=="Cash")
+                        result.Issues.Add(new(){ReportId=r.ReportId,IssueKey="cash_only_fallback",Description="Cash uses the explicitly reported Cash fact because cash-and-equivalents is unavailable. Unreported equivalents and investments are excluded; this is a conservative cash-only balance, not a reported total liquidity measure."});
+                    break;
                 }
                 if(Get(v,group.Key).HasValue)break;
             }
@@ -61,15 +66,25 @@ public sealed class FinancialNormalizer
         var monetaryKeys=aliases.Where(a=>a.UnitCode.StartsWith("USD")).Select(a=>(a.SourceKind.ToUpperInvariant(),a.AliasKey.ToUpperInvariant())).ToHashSet();
         result.Currency=string.Join(",",all.Where(o=>o.ReportId==r.ReportId&&monetaryKeys.Contains((o.SourceKind.ToUpperInvariant(),o.Key.ToUpperInvariant()))&&CurrencyRateBook.Currency(o.Unit).Length==3&&CurrencyRateBook.Currency(o.Unit)!="USD").Select(o=>CurrencyRateBook.Currency(o.Unit)).Distinct().Order());
         if(result.Currency.Length==0)result.Currency="USD";
+        var impairment=all.Where(o=>o.ReportId==r.ReportId&&o.SourceKind=="fact"&&o.Unit=="USD"&&o.End==r.PeriodEndDate&&o.Start.HasValue&&Math.Abs((o.Start.Value-r.PeriodStartDate).TotalDays)<=7&&
+            new[]{"GoodwillImpairmentLoss","GoodwillImpairment","GoodwillImpairmentCharge","GoodwillAndIntangibleAssetImpairment"}.Contains(o.Key,StringComparer.OrdinalIgnoreCase)).Select(o=>Math.Max(0,o.Value)).DefaultIfEmpty(0).Max();
+        if(impairment>0&&v.Revenue>0&&impairment/v.Revenue>.01)
+            result.Issues.Add(new(){ReportId=r.ReportId,IssueKey="exceptional_goodwill_impairment",Description=$"Separately reported goodwill impairment {impairment:G6} USD exceeds 1% of period revenue. GAAP earnings are retained; this period is excluded from historical sustainable margin targets."});
+        var combinedCharge=all.Where(o=>o.ReportId==r.ReportId&&o.SourceKind=="fact"&&o.Unit=="USD"&&o.End==r.PeriodEndDate&&o.Start.HasValue&&Math.Abs((o.Start.Value-r.PeriodStartDate).TotalDays)<=7&&o.Key.Equals("RestructuringSettlementAndImpairmentProvisions",StringComparison.OrdinalIgnoreCase)).Select(o=>Math.Max(0,o.Value)).DefaultIfEmpty(0).Max();
+        if(combinedCharge>0&&v.Revenue>0&&combinedCharge/v.Revenue>.05)
+            result.Issues.Add(new(){ReportId=r.ReportId,IssueKey="material_mixed_charge_period",Description=$"Reported restructuring/settlement/impairment charges {combinedCharge:G6} USD exceed 5% of revenue. Their components cannot be separated from these data, so no earnings or cash add-back is made. This period is excluded from historical sustainable margin targets."});
         v.Fcf??=v.Cfo-Math.Abs(v.Capex??double.NaN);
         if(v.Fcf.HasValue&&!double.IsFinite(v.Fcf.Value))v.Fcf=null;
         if(v.Capex.HasValue)v.Capex=Math.Abs(v.Capex.Value);
         if(v.InterestExpense<0){v.InterestExpense=null;result.Issues.Add(new(){ReportId=r.ReportId,IssueKey="negative_interest_expense",Description="A negative/net interest-credit observation does not establish a positive gross borrowing cost; the rate resolver requires a comparable expense or explicit borrowing rate."});}
         if(v.Sbc.HasValue)v.Sbc=Math.Max(0,v.Sbc.Value);
         if(v.CommonEarnings.HasValue)v.NetIncome=v.CommonEarnings;
-        v.Shares=v.DilutedShares>0?v.DilutedShares:v.EndShares>0?v.EndShares:v.BasicShares;
+        // Current issuer-wide ownership takes precedence over period-average EPS shares.
+        v.Shares=v.EndShares>0?v.EndShares:v.DilutedShares>0?v.DilutedShares:v.BasicShares;
         result.ShareObservationDate=r.PeriodEndDate;result.ShareSourceReportId=r.ReportId;
-        result.ShareSource=v.DilutedShares>0?"Reported diluted weighted-average shares":v.EndShares>0?"Reported period-end common shares":"Reported basic weighted-average shares";
+        result.ShareSource=v.EndShares>0?"Reported period-end combined common shares":v.DilutedShares>0?"Reported diluted weighted-average shares (period-end count unavailable)":"Reported basic weighted-average shares (period-end count unavailable)";
+        if(v.EndShares>0&&v.DilutedShares>0&&Math.Abs(v.EndShares.Value/v.DilutedShares.Value-1)>.1)
+            result.Issues.Add(new(){ReportId=r.ReportId,IssueKey="share_denominator_reconciliation",Description="Period-end common shares differ materially from diluted EPS shares. Issuer-wide cash and earnings use the period-end ownership denominator; share-class rights still require explicit security-basis review."});
         if(v.Shares is not >0)
         {
             // A dated cover-page count is an explicit fallback, never an old annual denominator.
@@ -157,12 +172,16 @@ public sealed class FinancialNormalizer
         x.HealthTransactionReportId=transactionSource?.Report.ReportId;x.HealthTransactionPeriodEnd=transactionSource?.Report.PeriodEndDate;
         x.UnitMarginRecoveryCap=model.UnitMarginRecoveryCap;
         x.GrowthCapexFadeYears=model.GrowthCapexFadeYears;x.MaintenanceCapexFloor=model.MaintenanceCapexFloor;x.DebtRepaymentFraction=model.DebtRepaymentFraction;
-        x.CapitalCoverageVerified=!model.RequireBroadCapex||current.Values.TotalCapex.HasValue;
         x.DebtPaydownYears=model.DebtPaydownYears;x.TargetNetDebtEbitda=model.TargetNetDebtEbitda;x.DebtRefinanceFraction=model.DebtRefinanceFraction;x.AssumedDebtRate=model.AssumedDebtRate;
         double? Capital(ReportFinancials h)=>model.RequireBroadCapex?h.Values.TotalCapex:h.Values.TotalCapex??h.Values.Capex;
         var capQ=q.Take(3).Select(Capital).ToArray();var capRecent=capQ.Count(v=>v.HasValue)>=2?RecentMean(capQ)*4:null;var capAnnual=annual is null?null:Capital(annual);
         x.Capex=capRecent.HasValue&&capAnnual.HasValue?capRecent*(1-model.AnnualWeight)+capAnnual*model.AnnualWeight:capRecent??capAnnual;
-        x.CapitalBasis=model.RequireBroadCapex?"Broad capital investment including productive aircraft/assets; current coverage "+x.CapitalCoverageVerified:"Reported total/tangible capital expenditure";
+        x.CapitalCoverageVerified=!model.RequireBroadCapex||x.Capex.HasValue;
+        if(model.RequireBroadCapex&&!current.Values.TotalCapex.HasValue&&capAnnual.HasValue)
+            current.Issues.Add(new(){ReportId=selected.ReportId,IssueKey="annual_broad_capex_anchor",Description=$"The current quarter lacks aircraft-inclusive capital spending. The forecast uses reported broad investment from annual report {annual!.Report.ReportId}, ended {annual.Report.PeriodEndDate:yyyy-MM-dd}, plus comparable available quarters. Narrow PP&E is not substituted; current-quarter and TTM free cash flow remain unavailable where coverage is incomplete."});
+        if(!current.Values.Sbc.HasValue&&x.Sbc.HasValue)
+            current.Issues.Add(new(){ReportId=selected.ReportId,IssueKey="normalized_sbc_anchor",Description=$"The current quarter does not separately report SBC. The forecast retains the disclosed normalized SBC anchor (annual report {annual?.Report.ReportId}); it does not treat the missing quarter as zero."});
+        x.CapitalBasis=model.RequireBroadCapex?"Broad capital investment including productive aircraft/assets; normalized forecast coverage "+x.CapitalCoverageVerified:"Reported total/tangible capital expenditure";
         if(x.Cfo.HasValue&&x.Capex.HasValue)x.Fcf=x.Cfo-x.Capex-(x.FinancingInterestPaid??0);
         x.LatestQuarterCapex=selected.PeriodType=="annual"?null:Capital(current);x.LatestQuarterFcf=selected.PeriodType=="annual"?null:current.Values.Cfo-Capital(current)-(current.Values.FinancingInterestPaid??0);
         if(selected.PeriodType=="annual"){x.TtmCfo=current.Values.Cfo;x.TtmCapex=Capital(current);}
@@ -221,15 +240,17 @@ public sealed class FinancialNormalizer
             x.GrowthSource=selected.PeriodType=="annual"?"Selected annual growth and annual flows; no quarterly momentum is inferred. The configured growth hold is used for the annual selection. No upper growth cap.":$"Recent-weighted growth from {reported.Length} reported rates; annual anchor {annual?.Report.ReportId.ToString()??"absent"}. Latest weights {weights[0]:G3}/{weights[1]:G3}/{weights[2]:G3}; annual weight {model.AnnualWeight:P0}. No upper growth cap; capture, momentum, persistence and fade determine the forecast.";
         }
         var shareChanges=new List<double>();
-        for(int i=0;i<q.Count-1;i++)if(q[i].Values.Shares>0&&q[i+1].Values.Shares>0)shareChanges.Add(q[i].Values.Shares!.Value/q[i+1].Values.Shares!.Value-1);
-        if(shareChanges.Any(c=>c>1||c<-.75)){x.Shares=null;}
+        for(int i=0;i<q.Count-1;i++)if(q[i].Values.EndShares>0&&q[i+1].Values.EndShares>0)
+            shareChanges.Add(q[i].Values.EndShares!.Value/q[i+1].Values.EndShares!.Value-1);
         var allShares=eligible.Where(h=>(selected.PeriodEndDate-h.Report.PeriodEndDate).TotalDays<=460&&h.Values.Shares>0).Select(h=>h.Values.Shares!.Value).ToArray();
-        if(allShares.Length>=2&&allShares.Max()/allShares.Min()>20)x.Shares=null; // unresolved unit scale, after known splits
-
-        var grossDilution=shareChanges.Count>=2?Math.Max(0,Math.Pow(Math.Max(.01,1+shareChanges.Average()),4)-1):0;
-        // Avoid counting the same stock compensation in both cash charge and inferred dilution. Only excess net issuance survives.
-        var compensationIssuance=x.Equity>0?(x.Sbc??0)/x.Equity.Value:0;
-        x.ForwardDilution=Math.Clamp(grossDilution-compensationIssuance,0,.5);
+        if(allShares.Length>=2&&allShares.Max()/allShares.Min()>20)x.Shares=null;
+        // Counts alone cannot identify recurring non-SBC issuance. Completed offerings,
+        // acquisitions and weighted-average timing effects belong in current ownership.
+        // SBC is already charged in owner cash / GAAP earnings. Additional recurring
+        // issuance requires an explicit scenario assumption, rather than SBC/book equity.
+        x.ForwardDilution=0;
+        if(shareChanges.Any(c=>c>.05))current.Issues.Add(new(){ReportId=selected.ReportId,IssueKey="discrete_equity_event",Description="Material period-end share-count change detected. Completed issuance is included in current shares and is not extrapolated as perpetual dilution. Future non-SBC issuance defaults to zero absent identified recurring issuance; review this assumption."});
+        if(current.Values.EndShares is not >0)current.Issues.Add(new(){ReportId=selected.ReportId,IssueKey="average_share_fallback",Description="Period-end ownership is missing; the disclosed average-share fallback may differ from current combined ownership. No recurring dilution is inferred from EPS averages."});
         var books=eligible.Where(h=>h.Values.Equity>0).Take(4).ToArray();
         var bc=new List<double>();for(int i=0;i<books.Length-1;i++)bc.Add(books[i].Values.Equity!.Value/books[i+1].Values.Equity!.Value-1);
         x.BookGrowth=bc.Count>=2?bc.Average()*4:0;x.BookVolatility=bc.Count>=2?Math.Sqrt(bc.Average(v=>Math.Pow(v-bc.Average(),2))):0;
@@ -313,9 +334,30 @@ public sealed class FinancialNormalizer
         x.CostOfRevenue??=x.Revenue-x.GrossProfit;
         var inventory=eligible.Where(h=>h.Values.Inventory.HasValue).GroupBy(h=>h.Report.PeriodEndDate).Select(g=>g.First().Values.Inventory).Take(3).ToArray();
         x.AverageInventory=inventory.Length>=2?Mean(inventory):Mean(new[]{current.Values.Inventory,annual?.Values.Inventory});
+        if(model.FundingTreatment=="levered_cash" && !current.Values.Cfo.HasValue)
+        {
+            x.CurrentReportComplete=false;
+            current.Issues.Add(new(){ReportId=selected.ReportId,IssueKey="current_cash_coverage",Description="The selected report is missing operating cash flow. Historical cash flows alone do not establish current cash coverage; no default midpoint is published until this observation is restored. Separately disclosed annual SBC and broad-capex anchors may support normalized costs, with provenance."});
+        }
+        // Keep GAAP earnings and health ratios intact. Exclude exceptional impairment
+        // periods from historical earnings-margin targets; no cash add-back is made.
+        var sustainable=eligible.Where(h=>h.Values.Revenue>0&&h.Values.NetIncome.HasValue&&!h.Issues.Any(i=>i.IssueKey is "exceptional_goodwill_impairment" or "material_mixed_charge_period"))
+            .Select(h=>h.Values.NetIncome!.Value/h.Values.Revenue!.Value).ToArray();
+        if(sustainable.Length>=2 && eligible.Any(h=>h.Issues.Any(i=>i.IssueKey is "exceptional_goodwill_impairment" or "material_mixed_charge_period")))
+        {
+            x.HistoricalMargin=SectorValuationPolicy.Median(sustainable);
+            x.HistoricalUnitMargin=x.HistoricalMargin;
+            current.Issues.Add(new(){ReportId=selected.ReportId,IssueKey="impairment_normalization",Description="Historical earnings-margin targets exclude periods with material separately reported goodwill impairment or mixed restructuring/impairment charges. GAAP current earnings, cash flows and SBC remain unchanged; no recurring amortization or cash cost is added back."});
+        }
+        if(model.FundingTreatment=="levered_cash"&&!x.Sbc.HasValue)
+            current.Issues.Add(new(){ReportId=selected.ReportId,IssueKey="missing_normalized_sbc",Description="No separately reported SBC was found in the eligible quarters or annual anchor. SBC is not assumed to be zero: the cash model and two-model midpoint are unavailable; the GAAP earnings-based unit model may remain available."});
         x.ResolutionIssues=current.Issues.ToList();
+        if(eligible.Any(h=>h.Issues.Any(i=>i.IssueKey=="allocated_compensation_reserve")))
+            x.ResolutionIssues.Add(new(){ReportId=selected.ReportId,IssueKey="allocated_compensation_reserve",Description="The normalized SBC anchor includes reported allocated share-based compensation expense, which may contain cash-settled awards. The full expense is reserved in owner cash; it may conservatively overlap compensation already paid in CFO. The reported expense is retained rather than a zero or an invented settlement split."});
         if(x.DebtSourceReportId.HasValue&&x.DebtSourceReportId!=selected.ReportId)x.ResolutionIssues.Add(new(){ReportId=selected.ReportId,IssueKey="prior_reported_debt",Description=$"Debt uses report {x.DebtSourceReportId}, observed {x.DebtObservationDate:yyyy-MM-dd}; current filing has no replacement balance. Reported zero is retained, not treated as missing."});
         DebtRateResolver.Resolve(x,eligible,selected,model);
+        if(!model.IsFinancial&&x.Debt>0&&CapitalFundingPolicy.Interest(x).HasValue)
+            x.FundingCostCarry=Math.Max(Math.Max(0,x.FundingCostCarry??0),Math.Max(0,CapitalFundingPolicy.Interest(x)!.Value-CapitalFundingPolicy.Rate(x,model)*x.Debt.Value));
         x.FundingInterestReference=CapitalFundingPolicy.Interest(x)??model.AssumedDebtRate*Math.Max(0,x.Debt??0);
         x.IncomeSource="Common GAAP net income after interest, tax and SBC";
         x.FundingSource=x.InterestExpense.HasValue?"Reported interest is already charged in net income and cash flow; funding scenarios apply its after-tax difference":"Reported interest is unavailable; the separately displayed configured fallback debt rate is an assumption in the capital-funding forecast, not an observed financing cost.";

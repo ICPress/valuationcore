@@ -25,6 +25,7 @@ public static class SectorValuationPolicy
         // Missing data/negative current margins must not become an automatic break-even floor.
         return Math.Clamp(own+change,Math.Min(m.TerminalMarginFloor,own),Math.Max(m.TerminalMarginCap,Math.Min(own,0)));
     }
+
     public static double? OwnerCash(ValuationInputs x,ModelDefinition m)
     {
         var cash=x.Fcf.HasValue&&x.Sbc.HasValue?x.Fcf-x.Sbc:m.BaseModelCode=="royalty_cash"?x.CommonEarnings:x.NetIncome;
@@ -48,7 +49,7 @@ public static class SectorValuationPolicy
         var own=x.HistoricalRoe??initial;
         var matching=peers.Where(p=>p.BookBasis==x.BookBasis&&(p.Nav??p.CommonEquity)>0&&p.NetIncome.HasValue)
             .Select(p=>p.NetIncome!.Value/(p.Nav??p.CommonEquity)!.Value).ToArray();
-        var target=secondary?own:Target(own,matching,m,x);
+        var target=own; // Common-book ROE is not comparable to an earnings/revenue margin.
         target=Math.Clamp(target,Math.Min(m.TerminalRoeFloor,initial),m.TerminalRoeCap);
         var n=Math.Max(1,m.ForecastYears);var fade=Math.Max(1,m.GrowthFadeYears);var pv=0d;var b=book;
         for(int y=1;y<=n;y++)
@@ -60,7 +61,7 @@ public static class SectorValuationPolicy
             pv+=(b*roe-b*bg-incremental)/discount(y);b*=1+bg;
         }
         var gt=Math.Clamp(terminalGrowth,0,Math.Max(0,target));
-        pv+=b*(target-gt)/(ke-gt)/discount(n);
+        pv+=b*(target-gt)/((1+ke)*(1+Math.Max(0,x.ForwardDilution))-1-gt)/discount(n);
         return Math.Max(0,pv/x.Shares!.Value);
     }
 }

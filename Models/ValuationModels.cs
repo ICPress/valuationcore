@@ -15,6 +15,13 @@ public class FinancialValues
     public double? TotalCapex {get;set;}
     public double? DepreciationAmortization {get;set;}
     public double? CurrentDebt {get;set;}
+    public double? DebtDueYear1 {get;set;}
+    public double? DebtDueYear2 {get;set;}
+    public double? DebtDueYear3 {get;set;}
+    public double? DebtDueYear4 {get;set;}
+    public double? DebtDueYear5 {get;set;}
+    public double? RestrictedCash {get;set;}
+
     public double? DebtPrincipalPaid {get;set;}
     public double? DebtIssued {get;set;}
     public double? FinancingInterestPaid {get;set;}
@@ -130,6 +137,7 @@ public sealed class FinancialReport
     public long StockTickerId { get; set; }
     public string PeriodType { get; set; } = "";
     public string FormType { get; set; } = "";
+    public string AccessionNumber { get; set; } = "";
     public DateTime PeriodStartDate { get; set; }
     public DateTime PeriodEndDate { get; set; }
     public DateTime FiledDate { get; set; }
@@ -472,7 +480,8 @@ public class ValuationSnapshot
     public long StockTickerId { get; set; }
     public long PeerGroupId { get; set; }
     public string ModelId { get; set; } = "";
-    public string ModelVersion { get; set; } = "4.8.2";
+    public string ModelVersion { get; set; } = "4.9.1";
+    public string AccessionNumber { get; set; } = "";
     public string TickerSymbol { get; set; } = "";
     public string EntityName { get; set; } = "";
     public string CountryCode { get; set; } = "";

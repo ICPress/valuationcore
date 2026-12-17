@@ -48,31 +48,33 @@ public sealed class ValuationStore(MySqlConnection c)
         var peerInputs=await SqlStore.Query<PeerInput>(c,"SELECT * FROM ticker_valuation_peer_input WHERE subject_report_id=@id",null,("@id",focus.Snapshot.ReportId));
         var peerRatios=await SqlStore.Query<PeerRatio>(c,"SELECT * FROM ticker_valuation_peer_ratio WHERE subject_report_id=@id",null,("@id",focus.Snapshot.ReportId));
         var storedPeers=peerSnapshots.Select(p=>new ValuationCalculation{Snapshot=p,Inputs=peerInputs.Single(i=>i.PeerStockTickerId==p.StockTickerId),Ratios=peerRatios.Where(r=>r.PeerStockTickerId==p.StockTickerId).Cast<ValuationRatio>().ToList()}).ToList();
-        var modelIds=focus.Peers.Select(p=>p.PeerStockTickerId).ToHashSet();
+        var repository=new FinancialRepository(c);
+        var selectedIdentities=await repository.ComparisonCandidates(tickerId);
+        var modelIds=selectedIdentities.Select(p=>p.StockTickerId).ToHashSet();
         var peers=storedPeers.Where(p=>modelIds.Contains(p.Snapshot.StockTickerId)).ToList();
-        // Presentation peers are independent of the full persisted model cohort used by scenarios.
-        var comparison=new List<ValuationCalculation>();var repository=new FinancialRepository(c);
+        // Dashboard identities and numerical inputs use the same selected main mapping.
+        // Persisted calculations are rebuilt by the worker when the peer fingerprint changes.
+        var comparison=new List<ValuationCalculation>();
         var subjectIdentity=await repository.Ticker(tickerId);if(subjectIdentity is not null)focus.Snapshot.IsArchived=subjectIdentity.IsArchived;
-        foreach(var identity in await repository.ComparisonCandidates(tickerId))
+        foreach(var identity in selectedIdentities)
         {
-            var cached=storedPeers.FirstOrDefault(p=>p.Snapshot.StockTickerId==identity.StockTickerId);
-            if(cached is null)
-            {
-                var candidates=await SqlStore.Query<ValuationSnapshot>(c,"SELECT * FROM ticker_peer_valuation WHERE stock_ticker_id=@id AND filed_date<=@filed AND period_end_date<=@ended ORDER BY period_end_date DESC,filed_date DESC,report_id DESC LIMIT 1",null,("@id",identity.StockTickerId),("@filed",focus.Snapshot.FiledDate),("@ended",focus.Snapshot.PeriodEndDate));
-                if(candidates.Count>0)cached=await Load(candidates[0].ReportId);
-            }
+            // Prefer the snapshot normalized under this subject's model. A compatible
+            // issuer snapshot supplies metrics while a newly mapped peer awaits rebuilding.
+            ValuationCalculation? cached=storedPeers.FirstOrDefault(p=>p.Snapshot.StockTickerId==identity.StockTickerId && p.Snapshot.ModelVersion==focus.Snapshot.ModelVersion && p.Snapshot.FiledDate<=focus.Snapshot.FiledDate && p.Snapshot.PeriodEndDate<=focus.Snapshot.PeriodEndDate && (focus.Snapshot.PeriodEndDate-p.Snapshot.PeriodEndDate).TotalDays<=460);
+            var candidates=await SqlStore.Query<ValuationSnapshot>(c,"SELECT * FROM ticker_peer_valuation WHERE stock_ticker_id=@id AND model_version=@version AND filed_date<=@filed AND period_end_date<=@ended ORDER BY period_end_date DESC,filed_date DESC,report_id DESC LIMIT 1",null,("@id",identity.StockTickerId),("@version",focus.Snapshot.ModelVersion),("@filed",focus.Snapshot.FiledDate),("@ended",focus.Snapshot.PeriodEndDate));
+            if(cached is null && candidates.Count>0 && (focus.Snapshot.PeriodEndDate-candidates[0].PeriodEndDate).TotalDays<=460)cached=await Load(candidates[0].ReportId);
             cached??=new ValuationCalculation{Snapshot=new(){StockTickerId=identity.StockTickerId,TickerSymbol=identity.TickerSymbol,EntityName=identity.EntityName,CountryCode=identity.CountryCode,ExchangeCode=identity.ExchangeCode,IsArchived=identity.IsArchived,GroupId=identity.GroupId,GroupName=identity.GroupName,OverallStatus="Pending"}};
             // Resolve current archive state for navigation even if the cached calculation predates retirement.
             cached.Snapshot.IsArchived=identity.IsArchived;comparison.Add(cached);
         }
         var bands=await SqlStore.Query<MetricBand>(c,"SELECT * FROM valuation_metric_band WHERE group_id=0 OR group_id=@g ORDER BY group_id",null,("@g",focus.Snapshot.GroupId));
         var metrics=await SqlStore.Query<HealthMetricDefinition>(c,"SELECT * FROM valuation_health_metric_definition WHERE group_id=0 OR group_id=@g ORDER BY group_id",null,("@g",focus.Snapshot.GroupId));
-        return new(){Focus=focus,Model=model,Periods=periods,Peers=peers,ComparisonPeers=ComparisonPeerSelector.Select(focus,comparison),Bands=bands.GroupBy(b=>b.MetricKey).Select(g=>g.Last()).ToList(),MetricDefinitions=metrics.GroupBy(d=>d.MetricKey).Select(g=>g.Last()).OrderBy(d=>d.Priority).ToList(),PeerDescription=model.Description};
+        return new(){DataNotice=selected.HasValue?"Historical filing selection; this is not a current-period estimate.":(DateTime.UtcNow.Date-focus.Snapshot.PeriodEndDate.Date).TotalDays>130?"The latest stored reporting period ended more than 130 days ago. A newer filing may be missing; these are dated historical estimates, not current fundamentals.":"Latest stored filing; check period-end and filing dates before using this research.",Focus=focus,Model=model,Periods=periods,Peers=peers,ComparisonPeers=ComparisonPeerSelector.Select(focus,comparison),Bands=bands.GroupBy(b=>b.MetricKey).Select(g=>g.Last()).ToList(),MetricDefinitions=metrics.GroupBy(d=>d.MetricKey).Select(g=>g.Last()).OrderBy(d=>d.Priority).ToList(),PeerDescription=await repository.PeerDescription(tickerId)};
     }
     public async Task Decorate(ValuationCalculation result,ModelDefinition m,List<ValuationInputs> peers)
     {
         var typed=m.BaseModelCode=="royalty_cash"||m.UnitModelCode is "franchise_earnings" or "transaction_owner" or "bank_distributable" or "utility_distributable";
-        var eligiblePeers=peers.Where(p=>m.PeerClass.Length==0||p.PeerClass==m.PeerClass).ToList();
+        var eligiblePeers=peers.ToList();
         if(m.RequireCommonEquity&&m.BaseModelCode=="bank_residual")eligiblePeers=eligiblePeers.Where(p=>p.BookBasis==result.Inputs.BookBasis&&(p.Nav??p.CommonEquity)>0&&p.NetIncome.HasValue).ToList();
         var defs=await SqlStore.Query<AssumptionDefinition>(c,"SELECT * FROM valuation_assumption_definition");
         foreach(var d in defs)

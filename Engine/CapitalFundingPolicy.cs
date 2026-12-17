@@ -13,8 +13,12 @@ public static class CapitalFundingPolicy
   var revenue=x.Revenue.Value;var debt=Math.Max(0,x.Debt??0);var openingDebt=debt;var kd=Rate(x,m);var tax=1-x.TaxRate;
   var reportedInterest=Interest(x)??x.FundingInterestReference??m.AssumedDebtRate*debt;
   // When reported interest is missing, CFO still contains it; the assumed add-back and deduction cancel at the current basis.
+  var unmatchedFunding=Math.Max(0,x.FundingCostCarry??0);
+  // Finance-lease or other interest not explained by modeled borrowing debt
+  // remains an expense instead of disappearing with the historical add-back.
   var cfoMargin=(x.Cfo!.Value+reportedInterest*tax-(x.FinancingInterestPaid??0))/revenue;
   var capexMargin=x.Capex!.Value/revenue;var sbcMargin=x.Sbc!.Value/revenue;
+  // Normalized current flows start the forecast; historical conversion anchors the fade.
   var ownCfo=x.HistoricalCfoMargin.HasValue?x.HistoricalCfoMargin.Value+reportedInterest*tax/revenue:cfoMargin;
   var ownCapex=x.HistoricalCapexMargin??capexMargin;
   // Initial spending is fully charged. Elevated growth investment is nominal and
@@ -29,13 +33,14 @@ public static class CapitalFundingPolicy
   // Recover only the operating cash conversion, while keeping capex and financing distinct.
   var cfoTarget=cashTarget+ownCapex+sbcMargin+reportedInterest*tax/revenue;
   var targetDebt=x.Ebitda>0?(x.TargetNetDebtEbitda??m.TargetNetDebtEbitda)*x.Ebitda.Value:0;
-  var pool=Math.Min(debt,Math.Max(0,debt-Math.Max(0,x.Cash??0)-Math.Max(0,targetDebt)));
+  var pool=Math.Min(debt,Math.Max(0,debt-Math.Max(0,(x.Cash??0)-Math.Max(0,x.RestrictedCash??0)-Math.Max(x.Capex??0,Math.Max(0,x.Revenue??0)*.02))-Math.Max(0,targetDebt)));
   pool*=Math.Clamp(x.DebtRepaymentFraction??m.DebtRepaymentFraction,0,1);var planned=pool/Math.Max(1,x.DebtPaydownYears??m.DebtPaydownYears);var pv=0d;var finalCash=0d;
   for(int y=1;y<=m.ForecastYears;y++)
   {
    revenue*=(1+growth(y))*(m.BaseModelCode=="royalty_cash"?1-(x.ResourceRunoffRate??m.ResourceRunoffRate):1);var w=weight(y);var preI=revenue*(cfoMargin*(1-w)+cfoTarget*w);
-   var capex=revenue*maintenanceMargin+growthCapital*Math.Max(0,1-(y-1)/capexYears);var sbc=revenue*sbcMargin;var interest=kd*debt;var fundingCarry=Math.Max(0,x.FundingCostCarry??0)*revenue/x.Revenue.Value;
-   var due=y==1?Math.Max(0,x.CurrentDebt??0)*(1-(x.DebtRefinanceFraction??m.DebtRefinanceFraction)):0;
+   var capex=revenue*maintenanceMargin+growthCapital*Math.Max(0,1-(y-1)/capexYears);var sbc=revenue*sbcMargin;var interest=kd*debt;var fundingCarry=Math.Max(unmatchedFunding,Math.Max(0,x.FundingCostCarry??0))*revenue/x.Revenue.Value;
+   var contractual=y switch{1=>x.DebtDueYear1??x.CurrentDebt,2=>x.DebtDueYear2,3=>x.DebtDueYear3,4=>x.DebtDueYear4,5=>x.DebtDueYear5,_=>null};
+   var due=Math.Max(0,contractual??0)*(1-Math.Clamp(x.DebtRefinanceFraction??m.DebtRefinanceFraction,0,1));
    var repayment=Math.Min(debt,Math.Max(Math.Min(pool,planned),due));pool=Math.Max(0,pool-repayment);
    var cash=preI-capex-sbc-(interest+fundingCarry)*tax-repayment;
    if(m.BaseModelCode=="royalty_cash")cash-=Math.Max(0,x.PreferredDividends??0);
@@ -50,10 +55,10 @@ public static class CapitalFundingPolicy
   }
   // Remaining debt continues to carry interest in perpetuity. Do not forgive debt or subtract it again from an equity claim.
   var last=result.CapitalProjections[^1];var terminalGrowth=m.BaseModelCode=="royalty_cash"?(1+gt)*(1-(x.ResourceRunoffRate??m.ResourceRunoffRate))-1:gt;
-  var terminal=(last.PreInterestOperatingCash-last.Revenue*maintenanceMargin-last.Sbc)*(1+terminalGrowth)-kd*debt*tax-Math.Max(0,x.FundingCostCarry??0)*last.Revenue/x.Revenue.Value*(1+terminalGrowth)*tax;
+  var terminal=(last.PreInterestOperatingCash-last.Revenue*maintenanceMargin-last.Sbc)*(1+terminalGrowth)-kd*debt*tax-Math.Max(unmatchedFunding,Math.Max(0,x.FundingCostCarry??0))*last.Revenue/x.Revenue.Value*(1+terminalGrowth)*tax;
   if(m.BaseModelCode=="royalty_cash")terminal-=Math.Max(0,x.PreferredDividends??0);
   if(m.BaseModelCode=="airline_cash"&&x.NetIncome.HasValue)terminal=Math.Min(terminal,Math.Max(0,x.NetIncome.Value)*last.Revenue/x.Revenue.Value*(1+gt)*(x.CashConversionCap??m.CashConversionCap));
-  pv+=terminal/(ke-terminalGrowth)/discount(m.ForecastYears);
+  pv+=terminal/((1+ke)*(1+Math.Max(0,x.ForwardDilution))-1-terminalGrowth)/discount(m.ForecastYears);
   return Math.Max(0,pv/x.Shares!.Value);
  }
  public static double? NetAssetLiquidityReserve(ValuationInputs x,ModelDefinition m)
