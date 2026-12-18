@@ -137,7 +137,7 @@ public sealed class FinancialNormalizer
             var firstThree=quarterSeries.Where(h=>h.Report.PeriodStartDate>=a.Report.PeriodStartDate&&h.Report.PeriodEndDate<a.Report.PeriodEndDate).OrderBy(h=>h.Report.PeriodEndDate).ToArray();
             if(firstThree.Length!=3||Math.Abs((firstThree[0].Report.PeriodStartDate-a.Report.PeriodStartDate).TotalDays)>7||Math.Abs((a.Report.PeriodEndDate-firstThree[^1].Report.PeriodEndDate).TotalDays-91)>20)continue;
             var values=a.Values.Copy();
-            foreach(var p in typeof(FinancialValues).GetProperties().Where(p=>!Stocks.Contains(p.Name)&&!SectorSnapshotFields.Contains(p.Name)&&p.Name!="ReportedGrowth"))
+            foreach(var p in typeof(FinancialValues).GetProperties().Where(p=>!Stocks.Contains(p.Name)&&!SectorSnapshotFields.Contains(p.Name)&&p.Name!="ReportedGrowth"&&p.Name!="ReportedGmvGrowth"))
             {var av=(double?)p.GetValue(a.Values);var preceding=firstThree.Select(h=>(double?)p.GetValue(h.Values)).ToArray();p.SetValue(values,av.HasValue&&preceding.All(v=>v.HasValue)?av-preceding.Sum(v=>v!.Value):null);}
             values.ReportedGrowth=null;values.Shares=a.Values.EndShares;values.DilutedShares=null;values.BasicShares=null;
             quarterSeries.Add(new(){Report=new(){ReportId=a.Report.ReportId,StockTickerId=a.Report.StockTickerId,PeriodType="derived_quarter",FormType=a.Report.FormType,PeriodStartDate=firstThree[^1].Report.PeriodEndDate.AddDays(1),PeriodEndDate=a.Report.PeriodEndDate,FiledDate=a.Report.FiledDate,FiscalYear=a.Report.FiscalYear,FiscalQuarter=4},Values=values,Currency=a.Currency});
@@ -153,7 +153,7 @@ public sealed class FinancialNormalizer
         foreach(var p in typeof(FinancialValues).GetProperties())
         {
             double? val;
-            if(Stocks.Contains(p.Name)||SectorSnapshotFields.Contains(p.Name)||p.Name=="ReportedGrowth")val=(double?)p.GetValue(current.Values);
+            if(Stocks.Contains(p.Name)||SectorSnapshotFields.Contains(p.Name)||p.Name=="ReportedGrowth"||p.Name=="ReportedGmvGrowth")val=(double?)p.GetValue(current.Values);
             else
             {
                 var quarterly=q.Take(3).Select(h=>(double?)p.GetValue(h.Values)).ToArray();
@@ -191,7 +191,7 @@ public sealed class FinancialNormalizer
         x.PeerClass=model.PeerClass;
         if(current.ShareSourceReportId!=selected.ReportId&&current.Values.Shares>0)x.CurrentReportComplete=current.Values.NetIncome.HasValue||current.Values.Fcf.HasValue;
         if(model.RequireCommonEquity){x.Nav=x.TangibleCommonEquity??x.CommonEquity;x.BookBasis=x.TangibleCommonEquity.HasValue?"tangible_common":x.CommonEquity.HasValue?"common":"unresolved";}
-        x.ProfitabilityRecoveryRatio=model.PeerWeight;x.MaximumMarginRecovery=model.MaximumMarginRecovery;
+        x.ProfitabilityRecoveryRatio=model.BaseModelCode=="bnpl_earnings"?model.PeerWeight:0;x.MaximumMarginRecovery=model.BaseModelCode=="bnpl_earnings"?model.MaximumMarginRecovery:Math.Min(.005,model.MaximumMarginRecovery);
         if(model.CashConversionCap>0)x.CashConversionCap=model.CashConversionCap;
         if(model.UnitModelCode=="franchise_earnings"){x.RAndDNormalizationYears=model.RAndDNormalizationYears;x.ReplacementAmortizationRatio=model.ReplacementAmortizationRatio;}
         if(model.BaseModelCode=="royalty_cash")x.ResourceRunoffRate=model.ResourceRunoffRate;
@@ -299,7 +299,7 @@ public sealed class FinancialNormalizer
         {
             var unitMargins=eligible.Where(h=>h.Values.Gmv>0&&h.Values.NetIncome.HasValue).Take(8).Select(h=>h.Values.NetIncome!.Value/h.Values.Gmv!.Value).ToArray();
             x.HistoricalUnitMargin=unitMargins.Length>0?SectorValuationPolicy.Median(unitMargins):null;
-            x.UnitActivityGrowth=x.ObservedActivityGrowth;
+            x.UnitActivityGrowth=x.ObservedActivityGrowth??x.ReportedGmvGrowth;
             // Revenue drives the earnings/revenue base. Unit growth remains a separately
             // observed GMV signal; revenue growth is never relabelled as GMV growth.
             x.ObservedActivityGrowth=x.ObservedRevenueGrowth;

@@ -3,6 +3,9 @@ namespace Platform.Valuation;
 // Financial observations and computations are typed throughout; no serialized model payloads.
 public class FinancialValues
 {
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public double? ReportedGmvGrowth {get;set;}
+
     public double? ReportedBorrowingRate {get;set;}
     public double? Revenue { get; set; }
     public double? GrossProfit { get; set; }
@@ -480,7 +483,7 @@ public class ValuationSnapshot
     public long StockTickerId { get; set; }
     public long PeerGroupId { get; set; }
     public string ModelId { get; set; } = "";
-    public string ModelVersion { get; set; } = "4.9.1";
+    public string ModelVersion { get; set; } = "4.9.3";
     public string AccessionNumber { get; set; } = "";
     public string TickerSymbol { get; set; } = "";
     public string EntityName { get; set; } = "";

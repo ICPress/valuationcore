@@ -93,7 +93,7 @@ public sealed class ValuationStore(MySqlConnection c)
                 "debtPaydownYears" or "targetNetDebtEbitda" or "debtRefinanceFraction"=>m.FundingTreatment=="levered_cash"&&result.Inputs.Debt>0,
                 "assumedDebtRate"=>m.BaseModelCode=="utility_ratebase"&&result.Inputs.Debt>0,
                 "profitabilityRecoveryRatio" or "maximumMarginRecovery"=>eligiblePeers.Count>=m.MinimumPeers&&m.BaseModelCode is not ("resource_nav" or "utility_ratebase"),
-                "cashConversionCap"=>m.BaseModelCode=="airline_cash",
+                "cashConversionCap"=>m.CashConversionCap>0,
                 "rAndDNormalizationYears"=>m.UnitModelCode=="franchise_earnings"&&result.Inputs.AcquiredIprd.HasValue,
                 "replacementAmortizationRatio"=>m.UnitModelCode=="franchise_earnings"&&result.Inputs.IntangibleAmortization.HasValue,
                 "acquiredIprd" or "intangibleAmortization"=>m.UnitModelCode=="franchise_earnings",
@@ -116,6 +116,15 @@ public sealed class ValuationStore(MySqlConnection c)
             result.Assumptions.Add(new(){ReportId=result.Snapshot.ReportId,AssumptionKey="unitMargin",Label="Shareholder earnings / activity dollar",NumericValue=result.Inputs.UnitIncome/result.Inputs.UnitVolume,Unit="percent",Description="e: common earnings after funding, tax and GAAP SBC divided by coherent activity volume. Changing this changes the operating/unit model earnings margin.",Editable=true});
         if(result.Inputs.Debt>0)result.Assumptions.Add(new(){ReportId=result.Snapshot.ReportId,AssumptionKey="debtRateObservation",Label="Financing-rate basis",TextValue=$"{result.Inputs.DebtRateMethod}; source report {result.Inputs.DebtRateSourceReportId}, {result.Inputs.DebtRatePeriodStart:yyyy-MM-dd} to {result.Inputs.DebtRatePeriodEnd:yyyy-MM-dd}; {result.Inputs.DebtRatePeriodCount} period(s).",Description="k_d: forward borrowing rate is separate from historical P&L interest. Matched exposure uses the same dated start/end debt and interest flow; an explicit configured fallback is an assumption, not a reported rate.",Editable=false});
         if(result.Inputs.ShareSourceReportId.HasValue)result.Assumptions.Add(new(){ReportId=result.Snapshot.ReportId,AssumptionKey="shareObservation",Label="Reported share denominator",TextValue=$"{result.Inputs.ShareSource}; source report {result.Inputs.ShareSourceReportId}, observed/bounded {result.Inputs.ShareObservationDate:yyyy-MM-dd}",Description="Dated source of the split-normalized listed-share denominator. Weighted-average diluted and dated cover-page shares are not relabelled as each other.",Editable=false});
+        foreach(var assumption in result.Assumptions)
+        {
+            if(assumption.AssumptionKey=="cashConversionCap")
+            {assumption.Label="Earnings-supported cash ceiling";assumption.Description="Maximum sustainable shareholder cash / normalized positive common earnings. Applies to this configured airline or managed-care model; negative cash after investment and funding is never lifted to this ceiling.";}
+            if(assumption.AssumptionKey=="profitabilityRecoveryRatio")
+                assumption.Description=m.BaseModelCode=="bnpl_earnings"?"Disclosed BNPL turnaround: fraction of the peer profitability gap closed over the configured fade. Uses common earnings after funding, credit losses, tax and SBC. This is a forecast from losses, not a reported profit.":"Default zero upward recovery. An explicit scenario requires positive current profitability and supporting own history and peers; upward change is bounded by both 50 basis points and 10% of current margin. Cash conversion cannot exceed its current normalized level.";
+            if(assumption.AssumptionKey=="maximumMarginRecovery"&&m.BaseModelCode!="bnpl_earnings")
+                assumption.Description="Scenario ceiling in decimal margin points, further limited to 0.005 (50 basis points), 10% of current margin and observed own-history support. Default recovery fraction is zero.";
+        }
         // A sequential counterfactual bridge uses the engine for every adjustment.
         result.Contributions=ValueBridge.Build(result,m,peers);
         result.Sensitivities=SensitivityCalculator.Build(result,m,peers);

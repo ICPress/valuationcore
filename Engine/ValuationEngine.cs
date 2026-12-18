@@ -10,7 +10,7 @@ public sealed class ValuationEngine
     {
         var result=new ValuationCalculation{Inputs=x,CurrencyConversions=x.FxConversions,Definition=m};
         result.Issues.AddRange(x.ResolutionIssues);
-        // The caller supplies the explicitly selected main-instrument cohort.
+        // All explicitly selected peers remain eligible; numeric/basis checks apply below.
         var s=result.Snapshot=new ValuationSnapshot{ReportId=r.ReportId,AccessionNumber=r.AccessionNumber,StockTickerId=t.StockTickerId,TickerSymbol=t.TickerSymbol,EntityName=t.EntityName,CountryCode=t.CountryCode,ExchangeCode=t.ExchangeCode,GroupId=t.GroupId,GroupName=t.GroupName,ModelId=m.ModelId,PeriodType=r.PeriodType,FiscalYear=r.FiscalYear,FiscalQuarter=r.FiscalQuarter,PeriodStartDate=r.PeriodStartDate,PeriodEndDate=r.PeriodEndDate,FiledDate=r.FiledDate,CalculatedAt=DateTime.UtcNow,ShareBasisDate=basis,IsArchived=t.IsArchived,ModelDescription=m.Description,BaseDescription=m.BaseDescription,UnitDescription=m.UnitDescription,BaseFormula=m.BaseFormula,UnitFormula=m.UnitFormula,AnnualAnchorReportId=x.AnnualAnchorReportId,AnnualAnchorEnd=x.AnnualAnchorEnd,UnitReportId=x.UnitReportId,UnitPeriodEnd=x.UnitPeriodEnd,QuartersUsed=x.QuartersUsed,GrowthChangeCount=x.GrowthChangeCount,MarketPrice=x.MarketPrice,MarketPriceDate=x.MarketDate};
         void Issue(string k,string d)=>result.Issues.Add(new(){ReportId=r.ReportId,IssueKey=k,Description=d});
         if(peers.Count<m.MinimumPeers)Issue("limited_peer_coverage","Fewer than the configured minimum comparable peers are available. Peer profitability does not establish a recovery path; own-company reported history remains the basis.");
@@ -55,6 +55,7 @@ public sealed class ValuationEngine
             {
                 v*=(1+Growth(y))*(m.BaseModelCode=="royalty_cash"?1-(x.ResourceRunoffRate??m.ResourceRunoffRate):1);
                 var w=responsive?.MarginWeight(y)??Math.Min(1,y/fade);
+                if(initialMargin.HasValue&&terminalMargin>initialMargin.Value)w=Math.Min(w,Math.Min(1,y/Math.Max(5,m.MarginFadeYears)));
                 var income=initialMargin.HasValue?v*(initialMargin.Value*(1-w)+terminalMargin*w):initial*Math.Pow(1+g,y);
                 if(quality&&qualityAvailable)income*=Clamp(x.Quality,.25,1);
                 pv+=income/Discount(y);terminal=income;
@@ -66,7 +67,7 @@ public sealed class ValuationEngine
         var explicitCash=!m.IsFinancial&&x.Fcf.HasValue&&x.Sbc.HasValue;
         var marginPeers=peers.Where(p=>p.Revenue>0&&(!explicitCash||p.Fcf.HasValue&&p.Sbc.HasValue)).Select(p=>new{p,Income=explicitCash?SectorValuationPolicy.OwnerCash(p,m):p.NetIncome}).Where(p=>p.Income.HasValue).Select(p=>p.Income!.Value/p.p.Revenue!.Value).ToArray();
         var ownMargin=Ratio(owner,x.Revenue);
-        var ownTerminal=explicitCash?x.HistoricalOwnerCashMargin??ownMargin??0:x.HistoricalMargin??ownMargin??0;
+        var ownTerminal=ownMargin??0;
         if(m.BaseModelCode=="airline_cash"&&x.NetIncome.HasValue&&x.Revenue>0)
         {
             var ceiling=Math.Max(0,x.NetIncome.Value)/x.Revenue.Value*(x.CashConversionCap??m.CashConversionCap);
@@ -147,6 +148,8 @@ public sealed class ValuationEngine
             s.BaseValue=null;
             Issue("stale_cash_anchor_suppressed","Cash valuation withheld: the selected filing lacks current cash-flow/capex/SBC coverage. Historical anchors remain disclosed for inspection.");
         }
+        if(m.BaseModelCode=="bnpl_earnings")Issue("bnpl_recovery_scenario","This model explicitly assumes bounded partial recovery from common GAAP losses toward eligible BNPL peers over its disclosed forecast horizon. It is not a forecast of already-reported profitability; compare downside and lower-recovery scenarios.");
+        if(m.CashConversionCap>0&&m.BaseModelCode!="airline_cash")Issue("earnings_supported_cash","Projected shareholder cash is capped by normalized common earnings capacity. Operating cash movements, including insurance/claims timing, are not assumed to be freely distributable recurring profit.");
         if(x.Rp<.04)Issue("low_equity_risk_premium","The equity risk premium is below 4%. Review required-return sensitivity; this is a model assumption, not an observed company-specific cost of equity.");
         if(x.Debt>0)Issue("funding_schedule_limit","The forecast uses current debt and configured refinancing assumptions. A complete multi-year contractual maturity and lease schedule is not available in the supplied normalized inputs; review refinancing stress before using the estimate.");
         var volume=x.UnitVolume;
@@ -176,7 +179,7 @@ public sealed class ValuationEngine
         else if(m.UnitModelCode!="bnpl_unit"&&volume>0&&unitIncome.HasValue)
         {
             var own=unitIncome.Value/volume.Value;
-            var terminalOwn=m.UnitModelCode=="franchise_earnings"?x.HistoricalFranchiseMargin??own:(m.UseHistoricalMargins&&x.UnitKey=="revenue_dollar"?x.HistoricalUnitMargin??x.HistoricalMargin??own:own);
+            var terminalOwn=own; // Historical margins constrain recovery; they are not an automatic higher starting target.
             var target=SectorValuationPolicy.Target(terminalOwn,matching,m,x);
             s.UnitValue=Dcf(unitIncome.Value,own,target,volume.Value,!m.IsFinancial);
             s.UnitBasis=x.UnitKey;
@@ -205,6 +208,7 @@ public sealed class ValuationEngine
         s.UnitStatus=s.UnitValue.HasValue?"Calculated":"Unavailable: coherent unit volume or shareholder earnings missing";
         s.MidpointValue=s.BaseValue.HasValue&&s.UnitValue.HasValue?(s.BaseValue+s.UnitValue)/2:null;
         s.OverallStatus=s.MidpointValue.HasValue?"Calculated":"Data incomplete";
+        if(s.BaseValue==0&&s.UnitValue==0&&s.MidpointValue.HasValue){s.OverallStatus="Calculated: non-positive modeled equity";Issue("non_positive_equity_value","The available cash and earnings models produce no positive equity value under the selected assumptions. Zero is a calculated equity floor, not missing data or a statement that the traded security has no option value.");}
         if(!x.CurrentReportComplete){s.MidpointValue=null;s.OverallStatus="Data incomplete";Issue("incomplete_report","Current-report financial data is incomplete. Available component models are retained separately; no midpoint estimate is produced.");}
         if(result.CapitalProjections.Count>0 && s.BaseValue>0)
         {

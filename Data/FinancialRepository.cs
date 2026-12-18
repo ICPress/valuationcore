@@ -85,7 +85,7 @@ public sealed class FinancialRepository(MySqlConnection connection)
         var assignments=await SqlStore.Query<ModelAssignment>(connection,$"SELECT * FROM valuation_model_assignment WHERE stock_ticker_id=@id OR group_id=@g OR peer_group_id=@main ORDER BY (stock_ticker_id IS NOT NULL) DESC,(peer_group_id IS NOT NULL) DESC,assignment_id",null,("@id",ticker.StockTickerId),("@g",ticker.GroupId),("@main",mainId));
         var symbolOverride=(await SqlStore.Query<SymbolModelAssignment>(connection,"SELECT * FROM valuation_symbol_model_assignment WHERE country_code=@country AND ticker_symbol=@symbol",null,("@country",ticker.CountryCode),("@symbol",ticker.TickerSymbol))).FirstOrDefault();
         var key=assignments.FirstOrDefault()?.StockTickerId is not null?assignments[0].ModelId:symbolOverride?.ModelId??assignments.FirstOrDefault()?.ModelId??"default_owner";
-        return (await SqlStore.Query<ModelDefinition>(connection,"SELECT * FROM valuation_model WHERE model_id=@id",null,("@id",key))).Single();
+        return ValuationReadPolicy.Model(ticker,(await SqlStore.Query<ModelDefinition>(connection,"SELECT * FROM valuation_model WHERE model_id=@id",null,("@id",key))).Single());
     }
     public async Task<List<ReportFinancials>> History(long tickerId,DateTime filedThrough,DateTime basis)
     {
@@ -94,7 +94,7 @@ public sealed class FinancialRepository(MySqlConnection connection)
         var ids=string.Join(',',reports.Select(r=>r.ReportId));
         var observations=await SqlStore.Query<FinancialObservation>(connection,$@"SELECT v.report_id,'metric' source_kind,m.metric_key `key`,v.unit_code unit,v.metric_value value,NULL start,NULL end,v.metric_status status FROM financial_metric_value v JOIN financial_metric m USING(metric_id) WHERE v.report_id IN ({ids})
          UNION ALL SELECT report_id,'fact',concept_name,unit_code,reported_value,context_start_date,context_end_date,'Reported' FROM financial_fact WHERE report_id IN ({ids})");
-        var aliases=await SqlStore.Query<MetricAlias>(connection,"SELECT * FROM valuation_metric_alias ORDER BY priority");
+        var aliases=ValuationReadPolicy.Sources(await SqlStore.Query<MetricAlias>(connection,"SELECT * FROM valuation_metric_alias ORDER BY priority"));
         var splits=await SqlStore.Query<CorporateAction>(connection,"SELECT * FROM stock_ticker_event WHERE stock_ticker_id=@id AND status='Applied' AND split_ratio>0 AND effective_date<=@basis",null,("@id",tickerId),("@basis",basis.Date));
         // A pure rename preserves the security; a merger does not grant the acquirer's split history.
         var identity=await Ticker(tickerId);
@@ -135,7 +135,7 @@ public sealed class FinancialRepository(MySqlConnection connection)
                 else{x.MarketPrice*=conversion.UsdPerUnit;x.FxConversions.Add(new(){ReportId=report.ReportId,SourceReportId=report.ReportId,FieldKey="MarketPrice",SourceUnit=securities.OhlcCurrency,UsdPerUnit=conversion.UsdPerUnit,FirstRateDate=conversion.FirstRateDate,LastRateDate=conversion.LastRateDate,Method="ECB OHLC-date USD cross rate"});}
             }
             x.Shares/=securities.SecuritiesPerCommonShare;x.EndShares/=securities.SecuritiesPerCommonShare;
-            foreach(var p in typeof(FinancialValues).GetProperties().Where(p=>(!FinancialNormalizer.SectorSnapshotFields.Contains(p.Name)||p.Name=="StandardizedReserveValue")&&!new[]{"Shares","EndShares","BasicShares","DilutedShares","ReportedGrowth","ActiveCustomers","InventoryDaysReported"}.Contains(p.Name)))
+            foreach(var p in typeof(FinancialValues).GetProperties().Where(p=>(!FinancialNormalizer.SectorSnapshotFields.Contains(p.Name)||p.Name=="StandardizedReserveValue")&&!new[]{"Shares","EndShares","BasicShares","DilutedShares","ReportedGrowth","ReportedGmvGrowth","ActiveCustomers","InventoryDaysReported"}.Contains(p.Name)))
                 if(p.GetValue(x) is double v)p.SetValue(x,v*securities.CommonClaimWeight);
         }
         return x;
