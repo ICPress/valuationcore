@@ -5,7 +5,7 @@
   "description": "Financial research including latest quarterly fundamental metrics, fundamental models, and technical levels.",
   "websiteUrl": "https://icpress.org/docs/research",
   "repository": {
-    "url": "https://github.com/ICPress/valuationcore"
+    "url": "https://github.com/ICPress/valuationcore",
     "source": "github"
   },
   "version": "1.0.0",
