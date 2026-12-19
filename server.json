@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "org.icpress",
+  "name": "org.icpress/research",
   "title": "ICPress",
   "description": "Financial research including latest quarterly fundamental metrics, fundamental models, and technical levels.",
   "websiteUrl": "https://icpress.org/docs/research",
