@@ -48,31 +48,33 @@ public sealed class ValuationStore(MySqlConnection c)
         var peerInputs=await SqlStore.Query<PeerInput>(c,"SELECT * FROM ticker_valuation_peer_input WHERE subject_report_id=@id",null,("@id",focus.Snapshot.ReportId));
         var peerRatios=await SqlStore.Query<PeerRatio>(c,"SELECT * FROM ticker_valuation_peer_ratio WHERE subject_report_id=@id",null,("@id",focus.Snapshot.ReportId));
         var storedPeers=peerSnapshots.Select(p=>new ValuationCalculation{Snapshot=p,Inputs=peerInputs.Single(i=>i.PeerStockTickerId==p.StockTickerId),Ratios=peerRatios.Where(r=>r.PeerStockTickerId==p.StockTickerId).Cast<ValuationRatio>().ToList()}).ToList();
-        var modelIds=focus.Peers.Select(p=>p.PeerStockTickerId).ToHashSet();
+        var repository=new FinancialRepository(c);
+        var selectedIdentities=await repository.ComparisonCandidates(tickerId);
+        var modelIds=selectedIdentities.Select(p=>p.StockTickerId).ToHashSet();
         var peers=storedPeers.Where(p=>modelIds.Contains(p.Snapshot.StockTickerId)).ToList();
-        // Presentation peers are independent of the full persisted model cohort used by scenarios.
-        var comparison=new List<ValuationCalculation>();var repository=new FinancialRepository(c);
+        // Dashboard identities and numerical inputs use the same selected main mapping.
+        // Persisted calculations are rebuilt by the worker when the peer fingerprint changes.
+        var comparison=new List<ValuationCalculation>();
         var subjectIdentity=await repository.Ticker(tickerId);if(subjectIdentity is not null)focus.Snapshot.IsArchived=subjectIdentity.IsArchived;
-        foreach(var identity in await repository.ComparisonCandidates(tickerId))
+        foreach(var identity in selectedIdentities)
         {
-            var cached=storedPeers.FirstOrDefault(p=>p.Snapshot.StockTickerId==identity.StockTickerId);
-            if(cached is null)
-            {
-                var candidates=await SqlStore.Query<ValuationSnapshot>(c,"SELECT * FROM ticker_peer_valuation WHERE stock_ticker_id=@id AND filed_date<=@filed AND period_end_date<=@ended ORDER BY period_end_date DESC,filed_date DESC,report_id DESC LIMIT 1",null,("@id",identity.StockTickerId),("@filed",focus.Snapshot.FiledDate),("@ended",focus.Snapshot.PeriodEndDate));
-                if(candidates.Count>0)cached=await Load(candidates[0].ReportId);
-            }
+            // Prefer the snapshot normalized under this subject's model. A compatible
+            // issuer snapshot supplies metrics while a newly mapped peer awaits rebuilding.
+            ValuationCalculation? cached=storedPeers.FirstOrDefault(p=>p.Snapshot.StockTickerId==identity.StockTickerId && p.Snapshot.ModelVersion==focus.Snapshot.ModelVersion && p.Snapshot.FiledDate<=focus.Snapshot.FiledDate && p.Snapshot.PeriodEndDate<=focus.Snapshot.PeriodEndDate && (focus.Snapshot.PeriodEndDate-p.Snapshot.PeriodEndDate).TotalDays<=460);
+            var candidates=await SqlStore.Query<ValuationSnapshot>(c,"SELECT * FROM ticker_peer_valuation WHERE stock_ticker_id=@id AND model_version=@version AND filed_date<=@filed AND period_end_date<=@ended ORDER BY period_end_date DESC,filed_date DESC,report_id DESC LIMIT 1",null,("@id",identity.StockTickerId),("@version",focus.Snapshot.ModelVersion),("@filed",focus.Snapshot.FiledDate),("@ended",focus.Snapshot.PeriodEndDate));
+            if(cached is null && candidates.Count>0 && (focus.Snapshot.PeriodEndDate-candidates[0].PeriodEndDate).TotalDays<=460)cached=await Load(candidates[0].ReportId);
             cached??=new ValuationCalculation{Snapshot=new(){StockTickerId=identity.StockTickerId,TickerSymbol=identity.TickerSymbol,EntityName=identity.EntityName,CountryCode=identity.CountryCode,ExchangeCode=identity.ExchangeCode,IsArchived=identity.IsArchived,GroupId=identity.GroupId,GroupName=identity.GroupName,OverallStatus="Pending"}};
             // Resolve current archive state for navigation even if the cached calculation predates retirement.
             cached.Snapshot.IsArchived=identity.IsArchived;comparison.Add(cached);
         }
         var bands=await SqlStore.Query<MetricBand>(c,"SELECT * FROM valuation_metric_band WHERE group_id=0 OR group_id=@g ORDER BY group_id",null,("@g",focus.Snapshot.GroupId));
         var metrics=await SqlStore.Query<HealthMetricDefinition>(c,"SELECT * FROM valuation_health_metric_definition WHERE group_id=0 OR group_id=@g ORDER BY group_id",null,("@g",focus.Snapshot.GroupId));
-        return new(){Focus=focus,Model=model,Periods=periods,Peers=peers,ComparisonPeers=ComparisonPeerSelector.Select(focus,comparison),Bands=bands.GroupBy(b=>b.MetricKey).Select(g=>g.Last()).ToList(),MetricDefinitions=metrics.GroupBy(d=>d.MetricKey).Select(g=>g.Last()).OrderBy(d=>d.Priority).ToList(),PeerDescription=model.Description};
+        return new(){DataNotice=selected.HasValue?"Historical filing selection; this is not a current-period estimate.":(DateTime.UtcNow.Date-focus.Snapshot.PeriodEndDate.Date).TotalDays>130?"The latest stored reporting period ended more than 130 days ago. A newer filing may be missing; these are dated historical estimates, not current fundamentals.":"Latest stored filing; check period-end and filing dates before using this research.",Focus=focus,Model=model,Periods=periods,Peers=peers,ComparisonPeers=ComparisonPeerSelector.Select(focus,comparison),Bands=bands.GroupBy(b=>b.MetricKey).Select(g=>g.Last()).ToList(),MetricDefinitions=metrics.GroupBy(d=>d.MetricKey).Select(g=>g.Last()).OrderBy(d=>d.Priority).ToList(),PeerDescription=await repository.PeerDescription(tickerId)};
     }
     public async Task Decorate(ValuationCalculation result,ModelDefinition m,List<ValuationInputs> peers)
     {
         var typed=m.BaseModelCode=="royalty_cash"||m.UnitModelCode is "franchise_earnings" or "transaction_owner" or "bank_distributable" or "utility_distributable";
-        var eligiblePeers=peers.Where(p=>m.PeerClass.Length==0||p.PeerClass==m.PeerClass).ToList();
+        var eligiblePeers=peers.ToList();
         if(m.RequireCommonEquity&&m.BaseModelCode=="bank_residual")eligiblePeers=eligiblePeers.Where(p=>p.BookBasis==result.Inputs.BookBasis&&(p.Nav??p.CommonEquity)>0&&p.NetIncome.HasValue).ToList();
         var defs=await SqlStore.Query<AssumptionDefinition>(c,"SELECT * FROM valuation_assumption_definition");
         foreach(var d in defs)
@@ -91,7 +93,7 @@ public sealed class ValuationStore(MySqlConnection c)
                 "debtPaydownYears" or "targetNetDebtEbitda" or "debtRefinanceFraction"=>m.FundingTreatment=="levered_cash"&&result.Inputs.Debt>0,
                 "assumedDebtRate"=>m.BaseModelCode=="utility_ratebase"&&result.Inputs.Debt>0,
                 "profitabilityRecoveryRatio" or "maximumMarginRecovery"=>eligiblePeers.Count>=m.MinimumPeers&&m.BaseModelCode is not ("resource_nav" or "utility_ratebase"),
-                "cashConversionCap"=>m.BaseModelCode=="airline_cash",
+                "cashConversionCap"=>m.CashConversionCap>0,
                 "rAndDNormalizationYears"=>m.UnitModelCode=="franchise_earnings"&&result.Inputs.AcquiredIprd.HasValue,
                 "replacementAmortizationRatio"=>m.UnitModelCode=="franchise_earnings"&&result.Inputs.IntangibleAmortization.HasValue,
                 "acquiredIprd" or "intangibleAmortization"=>m.UnitModelCode=="franchise_earnings",
@@ -114,6 +116,15 @@ public sealed class ValuationStore(MySqlConnection c)
             result.Assumptions.Add(new(){ReportId=result.Snapshot.ReportId,AssumptionKey="unitMargin",Label="Shareholder earnings / activity dollar",NumericValue=result.Inputs.UnitIncome/result.Inputs.UnitVolume,Unit="percent",Description="e: common earnings after funding, tax and GAAP SBC divided by coherent activity volume. Changing this changes the operating/unit model earnings margin.",Editable=true});
         if(result.Inputs.Debt>0)result.Assumptions.Add(new(){ReportId=result.Snapshot.ReportId,AssumptionKey="debtRateObservation",Label="Financing-rate basis",TextValue=$"{result.Inputs.DebtRateMethod}; source report {result.Inputs.DebtRateSourceReportId}, {result.Inputs.DebtRatePeriodStart:yyyy-MM-dd} to {result.Inputs.DebtRatePeriodEnd:yyyy-MM-dd}; {result.Inputs.DebtRatePeriodCount} period(s).",Description="k_d: forward borrowing rate is separate from historical P&L interest. Matched exposure uses the same dated start/end debt and interest flow; an explicit configured fallback is an assumption, not a reported rate.",Editable=false});
         if(result.Inputs.ShareSourceReportId.HasValue)result.Assumptions.Add(new(){ReportId=result.Snapshot.ReportId,AssumptionKey="shareObservation",Label="Reported share denominator",TextValue=$"{result.Inputs.ShareSource}; source report {result.Inputs.ShareSourceReportId}, observed/bounded {result.Inputs.ShareObservationDate:yyyy-MM-dd}",Description="Dated source of the split-normalized listed-share denominator. Weighted-average diluted and dated cover-page shares are not relabelled as each other.",Editable=false});
+        foreach(var assumption in result.Assumptions)
+        {
+            if(assumption.AssumptionKey=="cashConversionCap")
+            {assumption.Label="Earnings-supported cash ceiling";assumption.Description="Maximum sustainable shareholder cash / normalized positive common earnings. Applies to this configured airline or managed-care model; negative cash after investment and funding is never lifted to this ceiling.";}
+            if(assumption.AssumptionKey=="profitabilityRecoveryRatio")
+                assumption.Description=m.BaseModelCode=="bnpl_earnings"?"Disclosed BNPL turnaround: fraction of the peer profitability gap closed over the configured fade. Uses common earnings after funding, credit losses, tax and SBC. This is a forecast from losses, not a reported profit.":"Default zero upward recovery. An explicit scenario requires positive current profitability and supporting own history and peers; upward change is bounded by both 50 basis points and 10% of current margin. Cash conversion cannot exceed its current normalized level.";
+            if(assumption.AssumptionKey=="maximumMarginRecovery"&&m.BaseModelCode!="bnpl_earnings")
+                assumption.Description="Scenario ceiling in decimal margin points, further limited to 0.005 (50 basis points), 10% of current margin and observed own-history support. Default recovery fraction is zero.";
+        }
         // A sequential counterfactual bridge uses the engine for every adjustment.
         result.Contributions=ValueBridge.Build(result,m,peers);
         result.Sensitivities=SensitivityCalculator.Build(result,m,peers);

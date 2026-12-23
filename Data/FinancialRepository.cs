@@ -4,6 +4,37 @@ namespace Platform.Valuation;
 
 public sealed class FinancialRepository(MySqlConnection connection)
 {
+    readonly Dictionary<long,Task<SelectedPeerGroup>> selectedGroups=[];
+    sealed record SelectedPeerGroup(long? MainId,List<long> Members);
+    public sealed class SelectedPeerRow { public long MainId {get;set;} public long Id {get;set;} }
+
+    Task<SelectedPeerGroup> SelectedGroup(long id)
+    {
+        if(!selectedGroups.TryGetValue(id,out var task))selectedGroups[id]=task=LoadSelectedGroup(id);
+        return task;
+    }
+    async Task<SelectedPeerGroup> LoadSelectedGroup(long id)
+    {
+        // Prefer this instrument's own main mapping. A reverse lookup selects one
+        // complete group, then the lowest main ID; groups are never combined.
+        var rows=await SqlStore.Query<SelectedPeerRow>(connection,@"WITH matching AS (
+            SELECT DISTINCT stock_ticker_id main_id FROM stock_ticker_peer
+            WHERE stock_ticker_id=@id OR stock_ticker_id_peer_id=@id
+        ), selected AS (
+            SELECT m.main_id FROM matching m JOIN stock_ticker_peer p ON p.stock_ticker_id=m.main_id
+            GROUP BY m.main_id
+            ORDER BY (m.main_id=@id) DESC,COUNT(DISTINCT p.stock_ticker_id_peer_id) DESC,m.main_id
+            LIMIT 1
+        ) SELECT main_id,main_id id FROM selected
+          UNION SELECT s.main_id,p.stock_ticker_id_peer_id id FROM selected s
+            JOIN stock_ticker_peer p ON p.stock_ticker_id=s.main_id",null,("@id",id));
+        if(rows.Count==0)return new(null,[id]);
+        var members=rows.Select(r=>r.Id).Distinct().Order().ToList();
+        if(!members.Contains(id)||members.Count-1>3)
+            throw new InvalidOperationException("The selected main instrument must define at most three other peers.");
+        return new(rows[0].MainId,members);
+    }
+    public async Task<long?> PeerMainId(long id)=>(await SelectedGroup(id)).MainId;
     public Dictionary<long,List<ValuationIssue>> InputIssues {get;}=[];
     CurrencyRateBook? currencyBook;
     async Task<CurrencyRateBook> Currencies()
@@ -23,51 +54,38 @@ public sealed class FinancialRepository(MySqlConnection connection)
     public async Task<List<FinancialReport>> Reports(long id)=>await SqlStore.Query<FinancialReport>(connection,"SELECT * FROM financial_report WHERE stock_ticker_id=@id ORDER BY period_end_date,filed_date,report_id",null,("@id",id));
     public async Task<List<long>> PeerIds(long id)
     {
-        var explicitPeers=await SqlStore.Query<PeerIdRow>(connection,"SELECT DISTINCT stock_ticker_id id FROM valuation_peer_group_member WHERE peer_group_id IN (SELECT peer_group_id FROM valuation_peer_group_member WHERE stock_ticker_id=@id)",null,("@id",id));
-        if(explicitPeers.Count>0)return explicitPeers.Select(p=>p.Id).Append(id).Distinct().Order().ToList();
-        // Each declared primary+peers is one non-directional cohort; reverse browsing retains co-peers.
-        var rows=await SqlStore.Query<PeerIdRow>(connection,@"SELECT DISTINCT p2.stock_ticker_id_peer_id id FROM stock_ticker_peer p1 JOIN stock_ticker_peer p2 ON p2.stock_ticker_id=p1.stock_ticker_id WHERE p1.stock_ticker_id=@id OR p1.stock_ticker_id_peer_id=@id
-          UNION SELECT DISTINCT p.stock_ticker_id id FROM stock_ticker_peer p WHERE p.stock_ticker_id=@id OR p.stock_ticker_id_peer_id=@id",null,("@id",id));
-        return rows.Select(v=>v.Id).Append(id).Distinct().Order().ToList();
+        var group=await SelectedGroup(id);var ids=new List<long>{id};
+        foreach(var member in group.Members.Where(member=>member!=id))
+            if(await Ticker(member) is not null)ids.Add(member);
+        return ids.Distinct().Order().ToList();
     }
     public async Task<List<TickerIdentity>> ComparablePeers(long subjectId,int limit=3)
-        =>(await MappedComparisonPeers(subjectId)).Take(Math.Clamp(limit,0,3)).ToList();
-    async Task<List<TickerIdentity>> MappedComparisonPeers(long subjectId)
-    {
-        // The declared primary and all of its mapped peers form a non-directional cohort.
-        var mapped=await SqlStore.Query<PeerIdRow>(connection,@"SELECT DISTINCT p2.stock_ticker_id_peer_id id FROM stock_ticker_peer p1 JOIN stock_ticker_peer p2 ON p2.stock_ticker_id=p1.stock_ticker_id WHERE p1.stock_ticker_id=@id OR p1.stock_ticker_id_peer_id=@id
-            UNION SELECT stock_ticker_id id FROM stock_ticker_peer WHERE stock_ticker_id=@id OR stock_ticker_id_peer_id=@id",null,("@id",subjectId));
-        var subject=await Ticker(subjectId);var candidates=new List<TickerIdentity>();
-        foreach(var id in mapped.Select(p=>p.Id).Where(id=>id!=subjectId).Distinct())
-        {
-            var identity=await Ticker(id);if(identity is not null)candidates.Add(identity);
-        }
-        var edges=await SqlStore.Query<PeerEdge>(connection,"SELECT * FROM stock_ticker_peer WHERE stock_ticker_id=@id OR stock_ticker_id_peer_id=@id",null,("@id",subjectId));
-        bool Direct(long id)=>edges.Any(e=>e.StockTickerId==id||e.StockTickerIdPeerId==id);
-        return candidates.OrderByDescending(t=>subject?.GroupId is not null&&t.GroupId==subject.GroupId)
-            .ThenByDescending(t=>Direct(t.StockTickerId)).ThenBy(t=>t.IsArchived)
-            .ThenBy(t=>t.TickerSymbol,StringComparer.Ordinal).ThenBy(t=>t.StockTickerId).ToList();
-    }
+        =>(await ComparisonCandidates(subjectId)).Take(Math.Clamp(limit,0,3)).ToList();
     public async Task<List<TickerIdentity>> ComparisonCandidates(long subjectId)
     {
-        var subject=await Ticker(subjectId);var mapped=await MappedComparisonPeers(subjectId);
-        var result=mapped.ToList();var seen=result.Select(t=>t.StockTickerId).Append(subjectId).ToHashSet();
-        // Backfill only through one additional declared relationship in the same sector.
-        // Never invent an unrelated sector peer, and never expand the valuation model cohort.
-        if(subject?.GroupId is not null)
-            foreach(var peer in mapped.Where(t=>t.GroupId==subject.GroupId))
-                foreach(var candidate in await MappedComparisonPeers(peer.StockTickerId))
-                    if(candidate.GroupId==subject.GroupId&&!candidate.IsArchived&&seen.Add(candidate.StockTickerId))result.Add(candidate);
-        return result.Take(24).ToList();
+        var group=await SelectedGroup(subjectId);var peers=new List<TickerIdentity>();
+        foreach(var id in group.Members.Where(id=>id!=subjectId))
+        {
+            var peer=await Ticker(id);if(peer is not null)peers.Add(peer);
+        }
+        return peers.OrderBy(p=>p.IsArchived).ThenBy(p=>p.TickerSymbol,StringComparer.Ordinal).ThenBy(p=>p.StockTickerId).ToList();
     }
+    public async Task<string> PeerDescription(long tickerId)
+    {
+        var mainId=await PeerMainId(tickerId)??tickerId;
+        var rows=await SqlStore.Query<PeerDescriptionRow>(connection,"SELECT description FROM stock_ticker_peer_description WHERE stock_ticker_id=@id LIMIT 1",null,("@id",mainId));
+        return rows.FirstOrDefault()?.Description??"";
+    }
+    public sealed class PeerDescriptionRow { public string Description {get;set;}=""; }
+
     public sealed class PeerIdRow{public long Id{get;set;}}
     public async Task<ModelDefinition> Model(TickerIdentity ticker,List<long> peers)
     {
-        var ids=string.Join(',',peers);
-        var assignments=await SqlStore.Query<ModelAssignment>(connection,$"SELECT * FROM valuation_model_assignment WHERE stock_ticker_id=@id OR group_id=@g OR peer_group_id IN (SELECT peer_group_id FROM valuation_peer_group_member WHERE stock_ticker_id=@id UNION SELECT stock_ticker_id FROM stock_ticker_peer WHERE stock_ticker_id=@id OR stock_ticker_id_peer_id=@id) ORDER BY (stock_ticker_id IS NOT NULL) DESC,(peer_group_id IS NOT NULL) DESC,assignment_id",null,("@id",ticker.StockTickerId),("@g",ticker.GroupId));
+        var mainId=await PeerMainId(ticker.StockTickerId);
+        var assignments=await SqlStore.Query<ModelAssignment>(connection,$"SELECT * FROM valuation_model_assignment WHERE stock_ticker_id=@id OR group_id=@g OR peer_group_id=@main ORDER BY (stock_ticker_id IS NOT NULL) DESC,(peer_group_id IS NOT NULL) DESC,assignment_id",null,("@id",ticker.StockTickerId),("@g",ticker.GroupId),("@main",mainId));
         var symbolOverride=(await SqlStore.Query<SymbolModelAssignment>(connection,"SELECT * FROM valuation_symbol_model_assignment WHERE country_code=@country AND ticker_symbol=@symbol",null,("@country",ticker.CountryCode),("@symbol",ticker.TickerSymbol))).FirstOrDefault();
         var key=assignments.FirstOrDefault()?.StockTickerId is not null?assignments[0].ModelId:symbolOverride?.ModelId??assignments.FirstOrDefault()?.ModelId??"default_owner";
-        return (await SqlStore.Query<ModelDefinition>(connection,"SELECT * FROM valuation_model WHERE model_id=@id",null,("@id",key))).Single();
+        return ValuationReadPolicy.Model(ticker,(await SqlStore.Query<ModelDefinition>(connection,"SELECT * FROM valuation_model WHERE model_id=@id",null,("@id",key))).Single());
     }
     public async Task<List<ReportFinancials>> History(long tickerId,DateTime filedThrough,DateTime basis)
     {
@@ -76,7 +94,7 @@ public sealed class FinancialRepository(MySqlConnection connection)
         var ids=string.Join(',',reports.Select(r=>r.ReportId));
         var observations=await SqlStore.Query<FinancialObservation>(connection,$@"SELECT v.report_id,'metric' source_kind,m.metric_key `key`,v.unit_code unit,v.metric_value value,NULL start,NULL end,v.metric_status status FROM financial_metric_value v JOIN financial_metric m USING(metric_id) WHERE v.report_id IN ({ids})
          UNION ALL SELECT report_id,'fact',concept_name,unit_code,reported_value,context_start_date,context_end_date,'Reported' FROM financial_fact WHERE report_id IN ({ids})");
-        var aliases=await SqlStore.Query<MetricAlias>(connection,"SELECT * FROM valuation_metric_alias ORDER BY priority");
+        var aliases=ValuationReadPolicy.Sources(await SqlStore.Query<MetricAlias>(connection,"SELECT * FROM valuation_metric_alias ORDER BY priority"));
         var splits=await SqlStore.Query<CorporateAction>(connection,"SELECT * FROM stock_ticker_event WHERE stock_ticker_id=@id AND status='Applied' AND split_ratio>0 AND effective_date<=@basis",null,("@id",tickerId),("@basis",basis.Date));
         // A pure rename preserves the security; a merger does not grant the acquirer's split history.
         var identity=await Ticker(tickerId);
@@ -117,7 +135,7 @@ public sealed class FinancialRepository(MySqlConnection connection)
                 else{x.MarketPrice*=conversion.UsdPerUnit;x.FxConversions.Add(new(){ReportId=report.ReportId,SourceReportId=report.ReportId,FieldKey="MarketPrice",SourceUnit=securities.OhlcCurrency,UsdPerUnit=conversion.UsdPerUnit,FirstRateDate=conversion.FirstRateDate,LastRateDate=conversion.LastRateDate,Method="ECB OHLC-date USD cross rate"});}
             }
             x.Shares/=securities.SecuritiesPerCommonShare;x.EndShares/=securities.SecuritiesPerCommonShare;
-            foreach(var p in typeof(FinancialValues).GetProperties().Where(p=>(!FinancialNormalizer.SectorSnapshotFields.Contains(p.Name)||p.Name=="StandardizedReserveValue")&&!new[]{"Shares","EndShares","BasicShares","DilutedShares","ReportedGrowth","ActiveCustomers","InventoryDaysReported"}.Contains(p.Name)))
+            foreach(var p in typeof(FinancialValues).GetProperties().Where(p=>(!FinancialNormalizer.SectorSnapshotFields.Contains(p.Name)||p.Name=="StandardizedReserveValue")&&!new[]{"Shares","EndShares","BasicShares","DilutedShares","ReportedGrowth","ReportedGmvGrowth","ActiveCustomers","InventoryDaysReported"}.Contains(p.Name)))
                 if(p.GetValue(x) is double v)p.SetValue(x,v*securities.CommonClaimWeight);
         }
         return x;

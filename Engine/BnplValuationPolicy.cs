@@ -13,8 +13,13 @@ public static class BnplValuationPolicy
    .Select(p=>(unit?p.UnitIncome!.Value/p.UnitVolume!.Value:p.NetIncome!.Value/p.Revenue!.Value));
   var settings=new ModelDefinition();foreach(var prop in typeof(ModelDefinition).GetProperties())prop.SetValue(settings,prop.GetValue(m));
   settings.MaximumMarginRecovery=unit?x.UnitMarginRecoveryCap??m.UnitMarginRecoveryCap:x.MaximumMarginRecovery??m.MaximumMarginRecovery;
-  var targetInputs=ValuationEngine.Scenario(x,[]);targetInputs.MaximumMarginRecovery=settings.MaximumMarginRecovery;
-  var target=SectorValuationPolicy.Target(own,comparable,settings,targetInputs);
+  // This is an explicitly configured BNPL turnaround model, not the generic
+  // no-recovery default. Revenue and GMV have distinct margin units and caps.
+  var margins=comparable.Where(double.IsFinite).ToArray();
+  var benchmark=margins.Length>=m.MinimumPeers?SectorValuationPolicy.Median(margins):own;
+  var change=Math.Clamp(x.ProfitabilityRecoveryRatio??m.PeerWeight,0,1)*(benchmark-own);
+  if(change>0)change=Math.Min(change,Math.Max(0,settings.MaximumMarginRecovery));
+  var target=Math.Clamp(own+change,Math.Min(m.TerminalMarginFloor,own),Math.Max(m.TerminalMarginCap,Math.Min(own,0)));
   var initial=income.Value/volume.Value;var growth=unit?x.UnitActivityGrowth:x.RevenueGrowth;
   var g=growth.HasValue?GrowthPolicy.Apply(growth.Value,m):0;
   var terminalGrowth=growth.HasValue?Math.Min(Math.Min(m.TerminalGrowth,Math.Max(0,g)),k-.005):0;

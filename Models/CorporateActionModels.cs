@@ -52,6 +52,7 @@ public sealed class ScenarioRequest
 }
 public sealed class ValuationDashboard
 {
+    public string DataNotice {get;set;}="";
     public ValuationCalculation Focus {get;set;}=new();
     public ModelDefinition Model {get;set;}=new();
     public List<ValuationCalculation> Peers {get;set;}=[];
@@ -60,7 +61,7 @@ public sealed class ValuationDashboard
     public List<ValuationSnapshot> Periods {get;set;}=[];
     public List<MetricBand> Bands {get;set;}=[];
     public string PeerDescription {get;set;}="";
-    public string EngineVersion {get;set;}="4.8.2";
+    public string EngineVersion {get;set;}=new ValuationSnapshot().ModelVersion;
     public List<HealthMetricDefinition> MetricDefinitions {get;set;}=[];
 }
 

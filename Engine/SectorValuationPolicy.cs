@@ -16,15 +16,29 @@ public static class SectorValuationPolicy
         var reserve=Math.Clamp(replacement??m.ReplacementAmortizationRatio,0,1);
         return v.NetIncome+(Math.Max(0,v.AcquiredIprd??0)*(1-1/horizon)+Math.Max(0,v.IntangibleAmortization??0)*(1-reserve))*(1-tax);
     }
-    public static double Target(double own,IEnumerable<double> comparable,ModelDefinition m,ValuationInputs x)
+    public static double Target(double current,IEnumerable<double> comparable,ModelDefinition m,ValuationInputs x)
+        =>Target(current,comparable,m,x,x.HistoricalUnitMargin??x.HistoricalMargin);
+    public static double Target(double current,IEnumerable<double> comparable,ModelDefinition m,ValuationInputs x,double? history)
     {
-        var a=comparable.Where(double.IsFinite).ToArray();var benchmark=a.Length>=m.MinimumPeers?Median(a):own;
-        var weight=Math.Clamp(x.ProfitabilityRecoveryRatio??m.PeerWeight,0,1);
-        var change=weight*(benchmark-own);
-        if(change>0)change=Math.Min(change,Math.Max(0,x.MaximumMarginRecovery??m.MaximumMarginRecovery));
-        // Missing data/negative current margins must not become an automatic break-even floor.
-        return Math.Clamp(own+change,Math.Min(m.TerminalMarginFloor,own),Math.Max(m.TerminalMarginCap,Math.Min(own,0)));
+        if(!double.IsFinite(current))return current;
+        // Current normalized economics are the anchor. Stronger history cannot
+        // bypass the recovery budget; weaker demonstrated history is retained.
+        var own=history.HasValue&&double.IsFinite(history.Value)?Math.Min(current,history.Value):current;
+        var values=comparable.Where(double.IsFinite).ToArray();
+        if(values.Length<m.MinimumPeers)return own;
+        var benchmark=Median(values);
+        if(benchmark<=own)
+            return own+Math.Clamp(m.PeerWeight,0,1)*(benchmark-own);
+        // Normalized inputs default this to zero. A user must explicitly request
+        // recovery; even then history, a small absolute cap and a relative cap apply.
+        var requested=Math.Clamp(x.ProfitabilityRecoveryRatio??0,0,1);
+        if(requested==0||!history.HasValue||!double.IsFinite(history.Value)||history.Value<=current||current<=0)return own;
+        var cap=Math.Min(.005,Math.Max(0,x.MaximumMarginRecovery??m.MaximumMarginRecovery));
+        cap=Math.Min(cap,current*.10);
+        var supported=Math.Min(benchmark-current,history.Value-current);
+        return Math.Min(current+Math.Min(cap,requested*Math.Max(0,supported)),Math.Max(current,m.TerminalMarginCap));
     }
+
     public static double? OwnerCash(ValuationInputs x,ModelDefinition m)
     {
         var cash=x.Fcf.HasValue&&x.Sbc.HasValue?x.Fcf-x.Sbc:m.BaseModelCode=="royalty_cash"?x.CommonEarnings:x.NetIncome;
@@ -45,10 +59,10 @@ public static class SectorValuationPolicy
     {
         var initial=income/book;
         // Match common/tangible common claims before comparing ROE; no preferred capital is assigned to common shares.
-        var own=x.HistoricalRoe??initial;
+        var own=Math.Min(initial,x.HistoricalRoe??initial); // No automatic historical-ROE rebound.
         var matching=peers.Where(p=>p.BookBasis==x.BookBasis&&(p.Nav??p.CommonEquity)>0&&p.NetIncome.HasValue)
             .Select(p=>p.NetIncome!.Value/(p.Nav??p.CommonEquity)!.Value).ToArray();
-        var target=secondary?own:Target(own,matching,m,x);
+        var target=own; // Common-book ROE is not comparable to an earnings/revenue margin.
         target=Math.Clamp(target,Math.Min(m.TerminalRoeFloor,initial),m.TerminalRoeCap);
         var n=Math.Max(1,m.ForecastYears);var fade=Math.Max(1,m.GrowthFadeYears);var pv=0d;var b=book;
         for(int y=1;y<=n;y++)
@@ -60,7 +74,7 @@ public static class SectorValuationPolicy
             pv+=(b*roe-b*bg-incremental)/discount(y);b*=1+bg;
         }
         var gt=Math.Clamp(terminalGrowth,0,Math.Max(0,target));
-        pv+=b*(target-gt)/(ke-gt)/discount(n);
+        pv+=b*(target-gt)/((1+ke)*(1+Math.Max(0,x.ForwardDilution))-1-gt)/discount(n);
         return Math.Max(0,pv/x.Shares!.Value);
     }
 }

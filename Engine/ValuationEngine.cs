@@ -10,14 +10,16 @@ public sealed class ValuationEngine
     {
         var result=new ValuationCalculation{Inputs=x,CurrencyConversions=x.FxConversions,Definition=m};
         result.Issues.AddRange(x.ResolutionIssues);
-        if(m.PeerClass.Length>0)peers=peers.Where(p=>p.PeerClass==m.PeerClass).ToArray();
-        var s=result.Snapshot=new ValuationSnapshot{ReportId=r.ReportId,StockTickerId=t.StockTickerId,TickerSymbol=t.TickerSymbol,EntityName=t.EntityName,CountryCode=t.CountryCode,ExchangeCode=t.ExchangeCode,GroupId=t.GroupId,GroupName=t.GroupName,ModelId=m.ModelId,PeriodType=r.PeriodType,FiscalYear=r.FiscalYear,FiscalQuarter=r.FiscalQuarter,PeriodStartDate=r.PeriodStartDate,PeriodEndDate=r.PeriodEndDate,FiledDate=r.FiledDate,CalculatedAt=DateTime.UtcNow,ShareBasisDate=basis,IsArchived=t.IsArchived,ModelDescription=m.Description,BaseDescription=m.BaseDescription,UnitDescription=m.UnitDescription,BaseFormula=m.BaseFormula,UnitFormula=m.UnitFormula,AnnualAnchorReportId=x.AnnualAnchorReportId,AnnualAnchorEnd=x.AnnualAnchorEnd,UnitReportId=x.UnitReportId,UnitPeriodEnd=x.UnitPeriodEnd,QuartersUsed=x.QuartersUsed,GrowthChangeCount=x.GrowthChangeCount,MarketPrice=x.MarketPrice,MarketPriceDate=x.MarketDate};
+        // All explicitly selected peers remain eligible; numeric/basis checks apply below.
+        var s=result.Snapshot=new ValuationSnapshot{ReportId=r.ReportId,AccessionNumber=r.AccessionNumber,StockTickerId=t.StockTickerId,TickerSymbol=t.TickerSymbol,EntityName=t.EntityName,CountryCode=t.CountryCode,ExchangeCode=t.ExchangeCode,GroupId=t.GroupId,GroupName=t.GroupName,ModelId=m.ModelId,PeriodType=r.PeriodType,FiscalYear=r.FiscalYear,FiscalQuarter=r.FiscalQuarter,PeriodStartDate=r.PeriodStartDate,PeriodEndDate=r.PeriodEndDate,FiledDate=r.FiledDate,CalculatedAt=DateTime.UtcNow,ShareBasisDate=basis,IsArchived=t.IsArchived,ModelDescription=m.Description,BaseDescription=m.BaseDescription,UnitDescription=m.UnitDescription,BaseFormula=m.BaseFormula,UnitFormula=m.UnitFormula,AnnualAnchorReportId=x.AnnualAnchorReportId,AnnualAnchorEnd=x.AnnualAnchorEnd,UnitReportId=x.UnitReportId,UnitPeriodEnd=x.UnitPeriodEnd,QuartersUsed=x.QuartersUsed,GrowthChangeCount=x.GrowthChangeCount,MarketPrice=x.MarketPrice,MarketPriceDate=x.MarketDate};
         void Issue(string k,string d)=>result.Issues.Add(new(){ReportId=r.ReportId,IssueKey=k,Description=d});
+        if(peers.Count<m.MinimumPeers)Issue("limited_peer_coverage","Fewer than the configured minimum comparable peers are available. Peer profitability does not establish a recovery path; own-company reported history remains the basis.");
         var leverage=Ratio(x.Debt.HasValue&&x.Cash.HasValue?Math.Max(0,x.Debt.Value-x.Cash.Value):null,x.Ebitda);
         double? kd=x.Debt>0?CapitalFundingPolicy.Rate(x,m):null;
         var incompleteFunding=!m.IsFinancial&&x.Debt>0&&(!x.Cash.HasValue||x.Ebitda is not >0);
         var risk=m.IsFinancial?0:Math.Min(m.MaximumLeveragePremium,Math.Max(0,(leverage??0)-2)*m.LeveragePremiumPerTurn)+Math.Max(0,(kd??m.DebtCostReferenceRate)-m.DebtCostReferenceRate)*m.DebtCostPremiumWeight;
         if(incompleteFunding){risk+=m.MissingFundingPremium;Issue("incomplete_funding_basis","Cash or positive operating EBITDA is missing; the configured uncertainty premium is applied instead of treating leverage risk as zero.");}
+        if(!m.IsFinancial&&x.Debt>0&&x.CurrentDebt is null)risk+=m.MissingFundingPremium;
         var ke=x.Rf+x.Rp+m.SectorRiskPremium+risk;
         var hasGrowth=x.RevenueGrowth.HasValue&&m.GrowthMethod!="none"&&m.BaseModelCode!="asset_book";
         var responsive=SemiconductorGrowthPolicy.Applies(m)?new SemiconductorGrowthPolicy(x,m,ke):null;
@@ -53,18 +55,19 @@ public sealed class ValuationEngine
             {
                 v*=(1+Growth(y))*(m.BaseModelCode=="royalty_cash"?1-(x.ResourceRunoffRate??m.ResourceRunoffRate):1);
                 var w=responsive?.MarginWeight(y)??Math.Min(1,y/fade);
+                if(initialMargin.HasValue&&terminalMargin>initialMargin.Value)w=Math.Min(w,Math.Min(1,y/Math.Max(5,m.MarginFadeYears)));
                 var income=initialMargin.HasValue?v*(initialMargin.Value*(1-w)+terminalMargin*w):initial*Math.Pow(1+g,y);
                 if(quality&&qualityAvailable)income*=Clamp(x.Quality,.25,1);
                 pv+=income/Discount(y);terminal=income;
             }
             var finalGrowth=m.BaseModelCode=="royalty_cash"?(1+gt)*(1-(x.ResourceRunoffRate??m.ResourceRunoffRate))-1:gt;
-            pv+=terminal*(1+finalGrowth)/(ke-finalGrowth)/Discount(m.ForecastYears);
+            pv+=terminal*(1+finalGrowth)/((1+ke)*(1+Math.Max(0,x.ForwardDilution))-1-finalGrowth)/Discount(m.ForecastYears);
             return Math.Max(0,pv/shares);
         }
         var explicitCash=!m.IsFinancial&&x.Fcf.HasValue&&x.Sbc.HasValue;
         var marginPeers=peers.Where(p=>p.Revenue>0&&(!explicitCash||p.Fcf.HasValue&&p.Sbc.HasValue)).Select(p=>new{p,Income=explicitCash?SectorValuationPolicy.OwnerCash(p,m):p.NetIncome}).Where(p=>p.Income.HasValue).Select(p=>p.Income!.Value/p.p.Revenue!.Value).ToArray();
         var ownMargin=Ratio(owner,x.Revenue);
-        var ownTerminal=explicitCash?x.HistoricalOwnerCashMargin??ownMargin??0:x.HistoricalMargin??ownMargin??0;
+        var ownTerminal=ownMargin??0;
         if(m.BaseModelCode=="airline_cash"&&x.NetIncome.HasValue&&x.Revenue>0)
         {
             var ceiling=Math.Max(0,x.NetIncome.Value)/x.Revenue.Value*(x.CashConversionCap??m.CashConversionCap);
@@ -140,6 +143,15 @@ public sealed class ValuationEngine
                 break;
         }
         s.BaseSource=source;
+        if(!x.CurrentReportComplete&&m.FundingTreatment=="levered_cash")
+        {
+            s.BaseValue=null;
+            Issue("stale_cash_anchor_suppressed","Cash valuation withheld: the selected filing lacks current cash-flow/capex/SBC coverage. Historical anchors remain disclosed for inspection.");
+        }
+        if(m.BaseModelCode=="bnpl_earnings")Issue("bnpl_recovery_scenario","This model explicitly assumes bounded partial recovery from common GAAP losses toward eligible BNPL peers over its disclosed forecast horizon. It is not a forecast of already-reported profitability; compare downside and lower-recovery scenarios.");
+        if(m.CashConversionCap>0&&m.BaseModelCode!="airline_cash")Issue("earnings_supported_cash","Projected shareholder cash is capped by normalized common earnings capacity. Operating cash movements, including insurance/claims timing, are not assumed to be freely distributable recurring profit.");
+        if(x.Rp<.04)Issue("low_equity_risk_premium","The equity risk premium is below 4%. Review required-return sensitivity; this is a model assumption, not an observed company-specific cost of equity.");
+        if(x.Debt>0)Issue("funding_schedule_limit","The forecast uses current debt and configured refinancing assumptions. A complete multi-year contractual maturity and lease schedule is not available in the supplied normalized inputs; review refinancing stress before using the estimate.");
         var volume=x.UnitVolume;
         var unitIncome=m.BaseModelCode=="royalty_cash"?x.CommonEarnings:m.UnitModelCode=="franchise_earnings"?SectorValuationPolicy.FranchiseEarnings(x,x.TaxRate,m,x.RAndDNormalizationYears,x.ReplacementAmortizationRatio):x.UnitIncome??(m.IsFinancial?financialIncome:null); // matched-period after-interest, tax and GAAP SBC
         var matching=peers.Where(p=>p.UnitKey==x.UnitKey&&p.UnitVolume>0).Select(p=>new{p,Income=m.UnitModelCode=="franchise_earnings"?SectorValuationPolicy.FranchiseEarnings(p,p.TaxRate,m):p.UnitIncome}).Where(p=>p.Income.HasValue).Select(p=>p.Income!.Value/p.p.UnitVolume!.Value).ToArray();
@@ -167,7 +179,7 @@ public sealed class ValuationEngine
         else if(m.UnitModelCode!="bnpl_unit"&&volume>0&&unitIncome.HasValue)
         {
             var own=unitIncome.Value/volume.Value;
-            var terminalOwn=m.UnitModelCode=="franchise_earnings"?x.HistoricalFranchiseMargin??own:(m.UseHistoricalMargins&&x.UnitKey=="revenue_dollar"?x.HistoricalUnitMargin??x.HistoricalMargin??own:own);
+            var terminalOwn=own; // Historical margins constrain recovery; they are not an automatic higher starting target.
             var target=SectorValuationPolicy.Target(terminalOwn,matching,m,x);
             s.UnitValue=Dcf(unitIncome.Value,own,target,volume.Value,!m.IsFinancial);
             s.UnitBasis=x.UnitKey;
@@ -196,7 +208,16 @@ public sealed class ValuationEngine
         s.UnitStatus=s.UnitValue.HasValue?"Calculated":"Unavailable: coherent unit volume or shareholder earnings missing";
         s.MidpointValue=s.BaseValue.HasValue&&s.UnitValue.HasValue?(s.BaseValue+s.UnitValue)/2:null;
         s.OverallStatus=s.MidpointValue.HasValue?"Calculated":"Data incomplete";
+        if(s.BaseValue==0&&s.UnitValue==0&&s.MidpointValue.HasValue){s.OverallStatus="Calculated: non-positive modeled equity";Issue("non_positive_equity_value","The available cash and earnings models produce no positive equity value under the selected assumptions. Zero is a calculated equity floor, not missing data or a statement that the traded security has no option value.");}
         if(!x.CurrentReportComplete){s.MidpointValue=null;s.OverallStatus="Data incomplete";Issue("incomplete_report","Current-report financial data is incomplete. Available component models are retained separately; no midpoint estimate is produced.");}
+        if(result.CapitalProjections.Count>0 && s.BaseValue>0)
+        {
+            var explicitPv=result.CapitalProjections.Sum(p=>p.ShareholderCash/p.DiscountFactor);
+            var terminalShare=1-explicitPv/(s.BaseValue.Value*shares);
+            if(terminalShare>.75)Issue("terminal_value_concentration",$"Terminal cash contributes approximately {terminalShare:P0} of the base value. Review return, growth and sustainable-margin sensitivities; this is not independent confirmation from two models.");
+        }
+        if(x.NoncontrollingInterest>0&&x.Assets>0&&x.NoncontrollingInterest/x.Assets>.01)Issue("minority_cash_claim","Consolidated cash flows may include material noncontrolling interests. Common earnings retain their reported claim, but cash distributions and acquisition obligations require review before treating consolidated cash as wholly distributable.");
+        if(x.ForwardDilution>.15)Issue("high_dilution_assumption","Additional recurring annual dilution exceeds 15%. Review issuance identity and proceeds before using this scenario.");
         return result;
     }
     public static ValuationInputs Scenario(ValuationInputs original,Dictionary<string,double> changes)
